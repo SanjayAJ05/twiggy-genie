@@ -1,5 +1,4 @@
 import 'dotenv/config';
-import { createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +6,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
+import { registerAuthRoutes, requireApiToken } from './server/authRoutes.ts';
 import { closeDbPool, getDbPool } from './server/db.ts';
 import { registerSearchRoutes } from './server/routes.ts';
 import { ensureSchemaAndSeed } from './server/seed.ts';
@@ -16,44 +16,6 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
-function sha256(value: string): Buffer {
-  return createHash('sha256').update(value, 'utf8').digest();
-}
-
-function requireBearerToken(req: Request, res: Response, next: NextFunction): void {
-  const expectedToken = process.env.TEST_TOKEN?.trim();
-  if (!expectedToken) {
-    res.setHeader('WWW-Authenticate', 'Bearer');
-    res.status(401).json({ error: 'Unauthorized' });
-    return;
-  }
-
-  const authHeader = req.headers.authorization;
-  if (!authHeader) {
-    res.setHeader('WWW-Authenticate', 'Bearer');
-    res.status(401).json({ error: 'Unauthorized' });
-    return;
-  }
-
-  const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
-  if (!match) {
-    res.setHeader('WWW-Authenticate', 'Bearer');
-    res.status(401).json({ error: 'Unauthorized' });
-    return;
-  }
-
-  const providedDigest = sha256(match[1]);
-  const expectedDigest = sha256(expectedToken);
-
-  if (!timingSafeEqual(providedDigest, expectedDigest)) {
-    res.setHeader('WWW-Authenticate', 'Bearer');
-    res.status(401).json({ error: 'Unauthorized' });
-    return;
-  }
-
-  next();
-}
-
 const pingInputSchema = {
   message: z.string().optional().describe('Optional message to echo back.'),
 };
@@ -61,10 +23,11 @@ const pingInputSchema = {
 const pingOutputSchema = {
   ok: z.boolean(),
   reply: z.string(),
+  user_id: z.string(),
   timestamp: z.string(),
 };
 
-function createMcpServer(): McpServer {
+function createMcpServer(userId: string): McpServer {
   const server = new McpServer({
     name: 'twiggy-genie',
     version: '1.0.0',
@@ -82,6 +45,7 @@ function createMcpServer(): McpServer {
       const output = {
         ok: true,
         reply: message ? `pong: ${message}` : 'pong',
+        user_id: userId,
         timestamp: new Date().toISOString(),
       };
       return {
@@ -108,6 +72,7 @@ function sendMethodNotAllowed(_req: Request, res: Response): void {
 async function startServer(): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
 
   app.get('/api/health', async (_req: Request, res: Response) => {
     const pool = getDbPool();
@@ -128,15 +93,17 @@ async function startServer(): Promise<void> {
     }
   });
 
+  registerAuthRoutes(app);
   registerSearchRoutes(app);
 
-  app.use('/mcp', requireBearerToken);
+  app.use('/mcp', requireApiToken);
 
   app.post(
     '/mcp',
     express.json({ limit: '1mb' }),
     async (req: Request, res: Response) => {
-      const server = createMcpServer();
+      const userId = String(res.locals.userId ?? '');
+      const server = createMcpServer(userId);
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,

@@ -4,35 +4,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import pg from 'pg';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-
-const { Pool } = pg;
+import { closeDbPool, getDbPool } from './server/db.ts';
+import { registerSearchRoutes } from './server/routes.ts';
+import { ensureSchemaAndSeed } from './server/seed.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
-
-let dbPool: pg.Pool | null = null;
-let dbPoolUrl: string | null = null;
-
-function getDbPool(): pg.Pool | null {
-  const databaseUrl = process.env.DATABASE_URL?.trim();
-  if (!databaseUrl) {
-    return null;
-  }
-  if (!dbPool || dbPoolUrl !== databaseUrl) {
-    if (dbPool) {
-      void dbPool.end();
-    }
-    dbPool = new Pool({ connectionString: databaseUrl });
-    dbPoolUrl = databaseUrl;
-  }
-  return dbPool;
-}
 
 function sha256(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
@@ -146,6 +128,8 @@ async function startServer(): Promise<void> {
     }
   });
 
+  registerSearchRoutes(app);
+
   app.use('/mcp', requireBearerToken);
 
   app.post(
@@ -237,17 +221,30 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   }
 
+  const pool = getDbPool();
+  if (pool) {
+    try {
+      const seedResult = await ensureSchemaAndSeed(pool);
+      if (seedResult.seeded) {
+        console.log(
+          `Seeded ${seedResult.restaurantsCount} restaurants and ${seedResult.dishesCount} dishes`,
+        );
+      }
+    } catch (error) {
+      console.error(
+        'Database initialization failed:',
+        error instanceof Error ? error.message : 'Unknown error',
+      );
+    }
+  }
+
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Twiggy Genie server listening on port ${PORT}`);
   });
 
   const shutdown = (): void => {
     httpServer.close(() => {
-      if (dbPool) {
-        void dbPool.end().finally(() => process.exit(0));
-      } else {
-        process.exit(0);
-      }
+      void closeDbPool().finally(() => process.exit(0));
     });
   };
 

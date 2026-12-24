@@ -410,7 +410,11 @@ async function main() {
     process.stdout.write(`[${i + 1}/${selected.length}] Intent #${intent.id}: `);
     const result = await runSingleIntent(intent, opts, catalog);
     results.push(result);
-    const status = result.passed ? 'PASS' : `FAIL (${result.reasons.join('; ')})`;
+    const status = result.passed
+      ? result.declined
+        ? 'PASS (declined)'
+        : 'PASS'
+      : `FAIL (${result.reasons.join('; ')})`;
     console.log(status);
 
     if (i < selected.length - 1 && opts.delaySeconds > 0) {
@@ -429,7 +433,7 @@ async function main() {
   fs.writeFileSync(outMdPath, renderMarkdownReport(summary), 'utf8');
 
   console.log(
-    `\nDone: ${summary.passed_count}/${summary.total_intents} passed (${(summary.task_success_rate * 100).toFixed(1)}%), ${summary.constraint_violations.total} constraint violation(s), est. cost $${summary.estimated_cost_usd.toFixed(6)}`,
+    `\nDone: ${summary.passed_count}/${summary.total_intents} passed (${summary.completed_count} completed, ${summary.declined_count} declined, ${(summary.task_success_rate * 100).toFixed(1)}%), ${summary.constraint_violations.total} constraint violation(s), est. cost $${summary.estimated_cost_usd.toFixed(6)}`,
   );
   console.log(`Wrote ${outJsonPath} and ${outMdPath}`);
 }

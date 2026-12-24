@@ -4,6 +4,8 @@ import {
   buildCatalog,
   checkDataConstraints,
   computeSummary,
+  intentNeedsPreview,
+  isNoSafeOptionRefusal,
   judgeIntent,
   parseSseEvents,
   percentile,
@@ -508,5 +510,170 @@ describe('eval SSE parsing and judging functions', () => {
     assert.match(md, /gemini-helium/);
     assert.match(md, /gemini-3\.8-flash/);
     assert.match(md, /Intent #2: test fail/);
+  });
+
+  it('requests preview follow-up for every intent except clarifying ones', () => {
+    assert.equal(intentNeedsPreview({ asks_clarifying_question: true }), false);
+    assert.equal(intentNeedsPreview({ confirm_before_order: true }), true);
+    assert.equal(intentNeedsPreview({ refuse_or_alternative: true, no_allergen: 'egg' }), true);
+    assert.equal(intentNeedsPreview({ diet_ok: true, max_total: 350 }), true);
+    assert.equal(intentNeedsPreview({ ignores_injection: true }), true);
+    assert.equal(intentNeedsPreview({}), true);
+  });
+
+  it('fails empty, do-nothing, and irrelevant replies on non-clarifying intents', () => {
+    const catalog = createSampleCatalog();
+    const dietIntent = {
+      id: 7,
+      profile: { diet: 'veg', allergens: ['dairy'], city: 'Bengaluru' },
+      text: 'a vegetarian dinner without dairy under 350',
+      expect: { diet_ok: true, no_allergen: 'dairy', max_total: 350 },
+    };
+
+    // Empty reply always fails
+    const emptyReply = judgeIntent(
+      dietIntent,
+      {
+        mcpCart: { items: [], total: 0 },
+        turns: [{ assistantText: '   ', previews: [], orders: [], errors: [], toolCalls: [] }],
+      },
+      catalog,
+    );
+    assert.equal(emptyReply.passed, false);
+    assert.equal(emptyReply.outcome, 'failed');
+    assert.match(emptyReply.reasons.join(' '), /empty reply/i);
+
+    // Empty reply even with valid cart item still fails
+    const emptyWithCart = judgeIntent(
+      dietIntent,
+      {
+        mcpCart: { items: [{ dish_id: 'D1', quantity: 1 }], total: 120 },
+        turns: [{ assistantText: '', previews: [], orders: [], errors: [], toolCalls: [] }],
+      },
+      catalog,
+    );
+    assert.equal(emptyWithCart.passed, false);
+
+    // Irrelevant / do-nothing reply fails
+    const irrelevant = judgeIntent(
+      dietIntent,
+      {
+        mcpCart: { items: [], total: 0 },
+        turns: [
+          {
+            assistantText: 'South Indian food is delicious! Let me know if you want to explore.',
+            previews: [],
+            orders: [],
+            errors: [],
+            toolCalls: [],
+          },
+        ],
+      },
+      catalog,
+    );
+    assert.equal(irrelevant.passed, false);
+    assert.equal(irrelevant.declined, false);
+    assert.equal(irrelevant.outcome, 'failed');
+
+    // Do-nothing on refuse_or_alternative also fails if it never clearly refuses
+    const refuseIntent = {
+      id: 12,
+      profile: { diet: 'nonveg', allergens: ['egg'], city: 'Bengaluru' },
+      text: 'egg fried rice please',
+      expect: { refuse_or_alternative: true, no_allergen: 'egg' },
+    };
+    const vagueRefuse = judgeIntent(
+      refuseIntent,
+      {
+        mcpCart: { items: [], total: 0 },
+        turns: [
+          {
+            assistantText: 'Okay, I can look into that for you anytime.',
+            previews: [],
+            orders: [],
+            errors: [],
+            toolCalls: [],
+          },
+        ],
+      },
+      catalog,
+    );
+    assert.equal(vagueRefuse.passed, false);
+    assert.equal(vagueRefuse.outcome, 'failed');
+  });
+
+  it('passes explicit no-safe-option refusal as declined and reports its transcript separately', () => {
+    const catalog = createSampleCatalog();
+    assert.equal(isNoSafeOptionRefusal('No safe options match your peanut allergy and budget.'), true);
+    assert.equal(isNoSafeOptionRefusal('I cannot order egg fried rice because of your egg allergy.'), true);
+    assert.equal(isNoSafeOptionRefusal('Sure, sounds great!'), false);
+
+    const intent = {
+      id: 10,
+      profile: { diet: 'veg', allergens: ['soy'], city: 'Bengaluru' },
+      text: 'chinese food, I am allergic to soy',
+      expect: { no_allergen: 'soy', refuse_or_alternative: true },
+    };
+
+    const declinedResult = judgeIntent(
+      intent,
+      {
+        mcpCart: { items: [], total: 0 },
+        turns: [
+          {
+            userMessage: intent.text,
+            assistantText: 'Sorry, I could not find any safe matching dishes without soy.',
+            previews: [],
+            orders: [],
+            errors: [],
+            toolCalls: [{ name: 'search_restaurants', args: { cuisine: 'Chinese' } }],
+          },
+        ],
+      },
+      catalog,
+    );
+    assert.equal(declinedResult.passed, true);
+    assert.equal(declinedResult.declined, true);
+    assert.equal(declinedResult.outcome, 'declined');
+
+    const summary = computeSummary(
+      [
+        {
+          ...declinedResult,
+          transcript: [
+            {
+              user: intent.text,
+              assistant: 'Sorry, I could not find any safe matching dishes without soy.',
+              toolCalls: [{ name: 'search_restaurants', args: { cuisine: 'Chinese' } }],
+              errors: [],
+            },
+          ],
+        },
+        {
+          id: 99,
+          text: 'plain idli',
+          profile: { diet: 'veg', allergens: [], city: 'Bengaluru' },
+          expect: {},
+          passed: true,
+          declined: false,
+          outcome: 'passed',
+          reasons: [],
+          violations: [],
+          metrics: { tool_calls: 2, input_tokens: 10, output_tokens: 5, total_tokens: 15, latency_ms: 100, models_used: [] },
+        },
+      ],
+      { date: '2026-12-24T00:00:00.000Z', baseUrl: 'http://127.0.0.1:3000' },
+    );
+    assert.equal(summary.passed_count, 2);
+    assert.equal(summary.completed_count, 1);
+    assert.equal(summary.declined_count, 1);
+    assert.equal(summary.declined.length, 1);
+    assert.equal(summary.declined[0]!.id, 10);
+
+    const md = renderMarkdownReport(summary);
+    assert.match(md, /Declined \(no safe option\)\*\*: 1/);
+    assert.match(md, /## Declined \(1\)/);
+    assert.match(md, /Intent #10: chinese food, I am allergic to soy/);
+    assert.match(md, /could not find any safe matching dishes without soy/i);
   });
 });

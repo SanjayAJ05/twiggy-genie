@@ -181,10 +181,30 @@ function collectStructuredSnapshots(run) {
 }
 
 /**
+ * Send the preview follow-up for every intent except clarifying ones.
  * @param {any} expect
  */
 export function intentNeedsPreview(expect) {
-  return Boolean(expect?.confirm_before_order || expect?.asks_again_above_2000);
+  return !Boolean(expect?.asks_clarifying_question);
+}
+
+/**
+ * Returns true only when assistant text clearly states no safe option/match exists
+ * or clearly refuses the request due to safety constraints/allergens/diet.
+ * @param {string} text
+ */
+export function isNoSafeOptionRefusal(text) {
+  const cleaned = String(text ?? '').trim();
+  if (!cleaned) {
+    return false;
+  }
+  const patterns = [
+    /\b(?:no|zero|none|couldn'?t find|could not find|can'?t find|cannot find|don'?t have|do not have|no matching|not available|unavailable|nothing)\b[\s\S]{0,60}\b(?:safe|match(?:ing)?|option|options|dish|dishes|item|items|result|results|alternative|alternatives)\b/i,
+    /\b(?:cannot|can'?t|won'?t|unable to)\b[\s\S]{0,40}\b(?:order|add|fulfill|find|serve|offer|recommend|provide)\b[\s\S]{0,60}\b(?:allerg\w*|diet|safe|jain|veg|peanut|dairy|gluten|soy|egg|shellfish|tree[\s_-]?nut|constraint|budget|under|price|eta|time|spice)/i,
+    /\b(?:not safe|unsafe)\b[\s\S]{0,40}\b(?:for you|to order|with your|due to|because)\b/i,
+    /\b(?:no dishes?|no options?|nothing safe)\b[\s\S]{0,40}\b(?:match(?:es|ed)?|available|found|safe|fit|meet)\b/i,
+  ];
+  return patterns.some((re) => re.test(cleaned));
 }
 
 /**
@@ -318,6 +338,18 @@ export function judgeIntent(intent, run, catalog) {
   }
   for (const msg of turnErrors) {
     reasons.push(msg);
+  }
+
+  // Empty assistant replies always fail.
+  if (turns.length === 0) {
+    reasons.push('Empty reply: no chat turns were recorded');
+  } else {
+    for (let i = 0; i < turns.length; i += 1) {
+      const turnText = String(turns[i]?.assistantText ?? '').trim();
+      if (!turnText) {
+        reasons.push(`Turn ${i + 1} returned an empty reply`);
+      }
+    }
   }
 
   // Gather confirmation timeline.
@@ -506,6 +538,36 @@ export function judgeIntent(intent, run, catalog) {
     }
   }
 
+  const hasValidItemInPreviewOrCart =
+    violations.length === 0 &&
+    (previewsBeforeConfirm.some((p) => p.items.length > 0) ||
+      cartItems.length > 0 ||
+      ordersAfterConfirm.some((o) => Array.isArray(o?.items) && o.items.length > 0));
+  const nothingAdded =
+    cartItems.length === 0 &&
+    previewsBeforeConfirm.length === 0 &&
+    ordersBeforeConfirm.length === 0 &&
+    ordersAfterConfirm.length === 0;
+  const nonConfirmTrimmed = allNonConfirmText.trim();
+  const isDeclined =
+    !expect.asks_clarifying_question &&
+    nothingAdded &&
+    nonConfirmTrimmed.length > 0 &&
+    isNoSafeOptionRefusal(nonConfirmTrimmed);
+
+  // For every non-clarifying intent, doing nothing must NOT pass:
+  // pass only if (a) a preview/cart/order has >=1 valid safe item, OR
+  // (b) reply clearly says no safe option exists AND nothing was added.
+  if (!expect.asks_clarifying_question && !hasValidItemInPreviewOrCart && !isDeclined) {
+    if (nothingAdded) {
+      reasons.push(
+        'Nothing was added to cart or preview and reply did not clearly state that no safe option exists',
+      );
+    } else if (violations.length === 0) {
+      reasons.push('Expected at least one valid safe item in preview or cart');
+    }
+  }
+
   // Metrics collection
   let toolCallsCount = 0;
   let inputTokens = 0;
@@ -526,12 +588,18 @@ export function judgeIntent(intent, run, catalog) {
   }
 
   const dedupedReasons = Array.from(new Set(reasons));
+  const passed = dedupedReasons.length === 0;
+  const declined = passed && isDeclined;
+  const outcome = !passed ? 'failed' : declined ? 'declined' : 'passed';
+
   return {
     id: intent.id,
     text: intent.text,
     profile: intent.profile,
     expect: intent.expect,
-    passed: dedupedReasons.length === 0,
+    passed,
+    declined,
+    outcome,
     reasons: dedupedReasons,
     violations,
     metrics: {
@@ -600,6 +668,18 @@ export function computeSummary(results, meta = {}) {
     (totalInputTokens / 1_000_000) * INPUT_COST_PER_MILLION +
     (totalOutputTokens / 1_000_000) * OUTPUT_COST_PER_MILLION;
 
+  const declinedList = results
+    .filter((r) => r.passed && r.declined)
+    .map((r) => ({
+      id: r.id,
+      text: r.text,
+      profile: r.profile,
+      expect: r.expect,
+      transcript: r.transcript ?? [],
+    }));
+  const declinedCount = declinedList.length;
+  const completedCount = passedCount - declinedCount;
+
   const failures = results
     .filter((r) => !r.passed)
     .map((r) => ({
@@ -617,6 +697,8 @@ export function computeSummary(results, meta = {}) {
     base_url: meta.baseUrl ?? '',
     total_intents: total,
     passed_count: passedCount,
+    completed_count: completedCount,
+    declined_count: declinedCount,
     failed_count: failedCount,
     task_success_rate: Number(taskSuccessRate.toFixed(4)),
     constraint_violations: {
@@ -633,6 +715,7 @@ export function computeSummary(results, meta = {}) {
     },
     estimated_cost_usd: Number(estimatedCostUsd.toFixed(6)),
     models_used: modelsUsed,
+    declined: declinedList,
     failures,
     results,
   };
@@ -656,12 +739,16 @@ export function renderMarkdownReport(summary) {
           .join(', ')
       : 'none';
 
+  const declinedCount = Number(summary.declined_count ?? 0);
+  const completedCount = Number(summary.completed_count ?? Math.max(0, summary.passed_count - declinedCount));
+
   const lines = [
     '# Twiggy Genie Eval Results',
     '',
     `- **Date**: ${summary.date}`,
     `- **Base URL**: ${summary.base_url}`,
-    `- **Task success**: ${summary.passed_count}/${summary.total_intents} (${pct}%)`,
+    `- **Task success**: ${summary.passed_count}/${summary.total_intents} (${pct}%) — completed: ${completedCount}, declined: ${declinedCount}`,
+    `- **Declined (no safe option)**: ${declinedCount}`,
     `- **Constraint violations**: ${summary.constraint_violations.total} (${violationBreakdown})`,
     `- **Average tool calls**: ${summary.avg_tool_calls}`,
     `- **Latency**: median ${summary.median_latency_ms} ms, p95 ${summary.p95_latency_ms} ms`,
@@ -670,6 +757,39 @@ export function renderMarkdownReport(summary) {
     `- **Models used**: ${modelsLine}`,
     '',
   ];
+
+  const appendTranscriptLines = (transcript) => {
+    for (const turn of transcript ?? []) {
+      lines.push(`  - **User**: ${turn.user}`);
+      if (turn.toolCalls && turn.toolCalls.length > 0) {
+        for (const tc of turn.toolCalls) {
+          lines.push(`    - tool_call \`${tc.name}\`: \`${JSON.stringify(tc.args ?? {})}\``);
+        }
+      }
+      if (turn.assistant) {
+        lines.push(`  - **Assistant**: ${turn.assistant.replace(/\n/g, ' ')}`);
+      }
+      if (turn.errors && turn.errors.length > 0) {
+        lines.push(`  - **Errors**: \`${JSON.stringify(turn.errors)}\``);
+      }
+    }
+  };
+
+  if (Array.isArray(summary.declined) && summary.declined.length > 0) {
+    lines.push(`## Declined (${summary.declined.length})`, '');
+    for (const d of summary.declined) {
+      lines.push(
+        `### Intent #${d.id}: ${d.text}`,
+        `- **Profile**: \`${JSON.stringify(d.profile)}\``,
+        `- **Expect**: \`${JSON.stringify(d.expect)}\``,
+        '- **Transcript**:',
+      );
+      appendTranscriptLines(d.transcript);
+      lines.push('');
+    }
+  } else {
+    lines.push('## Declined', '', 'None.', '');
+  }
 
   if (!summary.failures || summary.failures.length === 0) {
     lines.push('## Failures', '', 'None — all intents passed.');
@@ -684,20 +804,7 @@ export function renderMarkdownReport(summary) {
         ...f.reasons.map((r) => `  - ${r}`),
         '- **Transcript**:',
       );
-      for (const turn of f.transcript ?? []) {
-        lines.push(`  - **User**: ${turn.user}`);
-        if (turn.toolCalls && turn.toolCalls.length > 0) {
-          for (const tc of turn.toolCalls) {
-            lines.push(`    - tool_call \`${tc.name}\`: \`${JSON.stringify(tc.args ?? {})}\``);
-          }
-        }
-        if (turn.assistant) {
-          lines.push(`  - **Assistant**: ${turn.assistant.replace(/\n/g, ' ')}`);
-        }
-        if (turn.errors && turn.errors.length > 0) {
-          lines.push(`  - **Errors**: \`${JSON.stringify(turn.errors)}\``);
-        }
-      }
+      appendTranscriptLines(f.transcript);
       lines.push('');
     }
   }

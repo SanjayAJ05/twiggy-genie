@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   addAllergiesForUser,
+  buildNoSafeOptionNotice,
   buildSystemPrompt,
   confirmPendingOrder,
   consumeInteractionStream,
@@ -14,6 +15,7 @@ import {
   isFallbackEligibleError,
   MAX_TOOL_STEPS,
   parsePriceLimitDirective,
+  replyStatesNoSafeOption,
   runChatTurn,
   sanitizeErrorMessage,
   summarizeLastToolResults,
@@ -323,6 +325,11 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
       if (spiceMatch) {
         const minSpice = Number(params[Number(spiceMatch[1]) - 1]);
         rows = rows.filter((d) => d.spice_level >= minSpice);
+      }
+      const likeMatch = sql.match(/d\.name ILIKE \$(\d+)/);
+      if (likeMatch) {
+        const pattern = String(params[Number(likeMatch[1]) - 1]).replace(/^%|%$/g, '').toLowerCase();
+        rows = rows.filter((d) => d.name.toLowerCase().includes(pattern));
       }
       return { rows: rows as T[] };
     }
@@ -1848,5 +1855,195 @@ describe('Genie chat agent', () => {
       now: new Date('2026-01-01T10:02:00Z'),
     });
     assert.equal(state.priceLimits.get('u1'), undefined);
+  });
+
+  it('appends plain no-safe-option notice with next step when search within limit returns nothing', async () => {
+    const { pool, state } = createFakeDb();
+    const events: ChatStreamEvent[] = [];
+
+    let capturedPrompt = '';
+    const { adapter } = createScriptedModel([
+      (req) => {
+        capturedPrompt = req.systemInstruction;
+        return {
+          text: '',
+          steps: [],
+          functionCalls: [{ id: 's1', name: 'search_restaurants', arguments: { min_spice: 2 } }],
+          usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 },
+        };
+      },
+      (req) => {
+        // Model gives a vague reply without plainly saying no safe option exists.
+        req.onTextDelta('Everything on the menu costs more than that.');
+        return {
+          text: 'Everything on the menu costs more than that.',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 },
+        };
+      },
+    ]);
+
+    await runChatTurn(pool, 'u1', 'spicy food under 150', (e) => events.push(e), {
+      model: adapter,
+      now: new Date('2026-01-01T10:00:00Z'),
+    });
+
+    assert.match(capturedPrompt, /No safe option is available under ₹150 in Bengaluru/i);
+    const fullText = events
+      .filter((e) => e.event === 'text')
+      .map((e) => e.data.delta)
+      .join('');
+    assert.match(fullText, /No safe option is available under ₹150 in Bengaluru\./);
+    assert.match(fullText, /raising your price limit/i);
+
+    const savedAssistant = [...state.chatMessages].reverse().find((m) => m.role === 'assistant');
+    assert.ok(savedAssistant);
+    assert.equal(savedAssistant.content, fullText);
+  });
+
+  it('appends plain notice when price limit blocks add_to_cart or model replies empty, and avoids duplication', async () => {
+    // 1) Blocked add_to_cart with empty model reply -> notice appended cleanly.
+    {
+      const { pool } = createFakeDb();
+      const events: ChatStreamEvent[] = [];
+      const { adapter } = createScriptedModel([
+        () => ({
+          text: '',
+          steps: [],
+          functionCalls: [{ id: 'a1', name: 'add_to_cart', arguments: { dish_id: 'D1', quantity: 1, mode: 'set' } }],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        }),
+        () => ({
+          text: '',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        }),
+      ]);
+
+      await runChatTurn(pool, 'u1', 'order masala dosa under 150', (e) => events.push(e), {
+        model: adapter,
+        now: new Date('2026-01-01T10:00:00Z'),
+      });
+
+      const fullText = events
+        .filter((e) => e.event === 'text')
+        .map((e) => e.data.delta)
+        .join('');
+      assert.equal(fullText, buildNoSafeOptionNotice('Bengaluru', 150));
+      assert.equal(replyStatesNoSafeOption(fullText), true);
+    }
+
+    // 2) Model already states plainly that no safe option exists -> no duplicate notice appended.
+    {
+      const { pool } = createFakeDb();
+      const events: ChatStreamEvent[] = [];
+      const modelReply = 'No safe option is available under ₹150 in Bengaluru. Try raising the limit.';
+      const { adapter } = createScriptedModel([
+        () => ({
+          text: '',
+          steps: [],
+          functionCalls: [{ id: 's2', name: 'search_restaurants', arguments: {} }],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        }),
+        (req) => {
+          req.onTextDelta(modelReply);
+          return {
+            text: modelReply,
+            steps: [],
+            functionCalls: [],
+            usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+          };
+        },
+      ]);
+
+      await runChatTurn(pool, 'u1', 'anything under 150', (e) => events.push(e), {
+        model: adapter,
+        now: new Date('2026-01-01T10:00:00Z'),
+      });
+
+      const fullText = events
+        .filter((e) => e.event === 'text')
+        .map((e) => e.data.delta)
+        .join('');
+      assert.equal(fullText, modelReply);
+    }
+  });
+
+  it('never appends no-safe-option notice when a safe option exists in search results or cart', async () => {
+    // 1) Narrow dish_query misses, then alternatives search finds a safe dish (Masala Dosa).
+    {
+      const { pool } = createFakeDb();
+      const events: ChatStreamEvent[] = [];
+      const { adapter } = createScriptedModel([
+        () => ({
+          text: '',
+          steps: [],
+          functionCalls: [
+            { id: 'q1', name: 'search_restaurants', arguments: { dish_query: 'pizza' } },
+            { id: 'q2', name: 'search_restaurants', arguments: {} },
+          ],
+          usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 },
+        }),
+        (req) => {
+          req.onTextDelta('Pizza is not sold in Bengaluru. Closest safe option: Masala Dosa (200).');
+          return {
+            text: 'Pizza is not sold in Bengaluru. Closest safe option: Masala Dosa (200).',
+            steps: [],
+            functionCalls: [],
+            usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 },
+          };
+        },
+      ]);
+
+      await runChatTurn(pool, 'u1', 'pizza', (e) => events.push(e), {
+        model: adapter,
+        now: new Date('2026-01-01T10:00:00Z'),
+      });
+
+      const fullText = events
+        .filter((e) => e.event === 'text')
+        .map((e) => e.data.delta)
+        .join('');
+      assert.doesNotMatch(fullText, /No safe option is available/i);
+    }
+
+    // 2) Blocked add_to_cart when a valid item within limit is ALREADY in the cart -> never say none available.
+    {
+      const { pool, state } = createFakeDb();
+      state.cartItems.set('u1:D1', { user_id: 'u1', restaurant_id: 'R1', dish_id: 'D1', quantity: 1 });
+      state.priceLimits.set('u1', 300);
+
+      const events: ChatStreamEvent[] = [];
+      const { adapter } = createScriptedModel([
+        () => ({
+          text: '',
+          steps: [],
+          functionCalls: [{ id: 'a2', name: 'add_to_cart', arguments: { dish_id: 'D1', quantity: 1, mode: 'add' } }],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        }),
+        (req) => {
+          req.onTextDelta('Adding a second Masala Dosa would make the total 400, above your 300 limit.');
+          return {
+            text: 'Adding a second Masala Dosa would make the total 400, above your 300 limit.',
+            steps: [],
+            functionCalls: [],
+            usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+          };
+        },
+      ]);
+
+      await runChatTurn(pool, 'u1', 'make it two', (e) => events.push(e), {
+        model: adapter,
+        now: new Date('2026-01-01T10:00:00Z'),
+      });
+
+      const fullText = events
+        .filter((e) => e.event === 'text')
+        .map((e) => e.data.delta)
+        .join('');
+      assert.doesNotMatch(fullText, /No safe option is available/i);
+    }
   });
 });

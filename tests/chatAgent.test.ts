@@ -1444,17 +1444,93 @@ describe('Genie chat agent', () => {
       },
     };
 
+    const sleeps: number[] = [];
     await runChatTurn(pool, 'u1', 'check my cart', (e) => events.push(e), {
       model: primary,
       fallbackModels: [fallback],
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
     });
 
-    assert.equal(primaryCalls, 2);
+    // 1 initial call (returns view_cart) + 1 post-tool call + 2 retries on 503 = 4 total.
+    assert.equal(primaryCalls, 4);
+    assert.deepEqual(sleeps, [400, 800]);
     assert.equal(fallbackCalls, 0);
     const errorEvt = events.find((e) => e.event === 'error');
     assert.ok(errorEvt && errorEvt.event === 'error');
     assert.equal(errorEvt.data.stage, 'model');
     assert.match(errorEvt.data.message, /temporarily unavailable/i);
+  });
+
+  it('recovers from transient 503 after tool calls by retrying the same model twice with backoff', async () => {
+    const { pool } = createFakeDb();
+    const events: ChatStreamEvent[] = [];
+    const sleeps: number[] = [];
+    let primaryCalls = 0;
+    let fallbackCalls = 0;
+
+    const primary: ChatModelAdapter = {
+      modelName: 'primary-flaky-503',
+      async runTurn(req) {
+        primaryCalls += 1;
+        if (primaryCalls === 1) {
+          return {
+            text: '',
+            steps: [{ type: 'function_call', id: 'vc1', name: 'view_cart', arguments: {}, signature: 'sig_1' }],
+            functionCalls: [{ id: 'vc1', name: 'view_cart', arguments: {} }],
+            usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 },
+          };
+        }
+        if (primaryCalls <= 3) {
+          throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+        }
+        req.onTextDelta('Your cart is empty.');
+        return {
+          text: 'Your cart is empty.',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 4, outputTokens: 4, totalTokens: 8 },
+        };
+      },
+    };
+    const fallback: ChatModelAdapter = {
+      modelName: 'fallback-unused',
+      async runTurn() {
+        fallbackCalls += 1;
+        throw new Error('Should never switch models mid-turn');
+      },
+    };
+
+    await runChatTurn(pool, 'u1', 'check my cart', (e) => events.push(e), {
+      model: primary,
+      fallbackModels: [fallback],
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    assert.equal(primaryCalls, 4);
+    assert.deepEqual(sleeps, [400, 800]);
+    assert.equal(fallbackCalls, 0);
+    const doneEvt = events.find((e) => e.event === 'done');
+    assert.ok(doneEvt && doneEvt.event === 'done');
+    assert.equal(doneEvt.data.model, 'primary-flaky-503');
+  });
+
+  it('includes missing-dish alternative, no-profile-budget-as-max_price, and blame-price-after-retry rules', () => {
+    const prompt = buildSystemPrompt({
+      city: 'Pune',
+      diet: 'veg',
+      allergens: ['peanut'],
+      budget: 500,
+    });
+    assert.match(prompt, /not sold in Pune/i);
+    assert.match(prompt, /name up to two/i);
+    assert.match(prompt, /keeping the requested quantity/i);
+    assert.match(prompt, /never claim it is the requested dish/i);
+    assert.match(prompt, /do not use the profile budget as max_price/i);
+    assert.match(prompt, /blame budget or price only if a retry without max_price actually finds results/i);
   });
 
   it('shows a friendly message when all models fail with 503', async () => {

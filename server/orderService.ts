@@ -227,6 +227,20 @@ function escapeLikePattern(value: string): string {
   return value.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
 }
 
+export function normalizeCuisineFilter(value: string): string {
+  const trimmed = value.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === 'dessert' || lower === 'desserts') {
+    return 'Desserts';
+  }
+  return trimmed;
+}
+
+export function isDessertDishQuery(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  return lower === 'dessert' || lower === 'desserts' || lower === 'sweet' || lower === 'sweets';
+}
+
 export function deriveOrderStatus(
   placedAt: Date | string,
   cancelledAt: Date | string | null,
@@ -502,7 +516,7 @@ export async function searchRestaurantsForUser(
   const params: unknown[] = [city];
   const restConditions: string[] = ['LOWER(r.city) = LOWER($1)'];
   if (input.cuisine !== undefined) {
-    params.push(input.cuisine);
+    params.push(normalizeCuisineFilter(input.cuisine));
     restConditions.push(`LOWER(r.cuisine) = LOWER($${params.length})`);
   }
   if (input.min_rating !== undefined) {
@@ -560,7 +574,20 @@ export async function searchRestaurantsForUser(
   }
   if (input.dish_query !== undefined) {
     dishParams.push(`%${escapeLikePattern(input.dish_query)}%`);
-    dishConditions.push(`d.name ILIKE $${dishParams.length} ESCAPE '\\'`);
+    const likeIdx = dishParams.length;
+    const dessertRestaurantIds = isDessertDishQuery(input.dish_query)
+      ? restResult.rows
+          .filter((r) => r.cuisine.toLowerCase() === 'desserts')
+          .map((r) => r.id)
+      : [];
+    if (dessertRestaurantIds.length > 0) {
+      dishParams.push(dessertRestaurantIds);
+      dishConditions.push(
+        `(d.name ILIKE $${likeIdx} ESCAPE '\\' OR d.restaurant_id = ANY($${dishParams.length}::text[]))`,
+      );
+    } else {
+      dishConditions.push(`d.name ILIKE $${likeIdx} ESCAPE '\\'`);
+    }
   }
 
   const dishResult = await pool.query<DishRecord>(

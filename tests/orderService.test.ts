@@ -196,6 +196,22 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
           price_band: 2,
         },
       ],
+      [
+        'R_DESSERT',
+        {
+          id: 'R_DESSERT',
+          name: 'Sugar Craft',
+          city: 'Bengaluru',
+          cuisine: 'Desserts',
+          description: 'Sweet treats.',
+          lat: 12.97,
+          lng: 77.59,
+          rating: 4.6,
+          open_hours: '10:00-23:00',
+          is_open: true,
+          price_band: 1,
+        },
+      ],
     ]),
     dishes: new Map([
       ['D_VEG_JAIN', { id: 'D_VEG_JAIN', restaurant_id: 'R1', name: 'Jain Idli', veg_type: 'veg', jain_friendly: true, spice_level: 2, allergens: [], price: 200, prep_minutes: 15, rating: 4.5 }],
@@ -207,6 +223,8 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
       ['D_R2_VEG', { id: 'D_R2_VEG', restaurant_id: 'R2', name: 'Paneer Tikka', veg_type: 'veg', jain_friendly: true, spice_level: 4, allergens: ['dairy'], price: 300, prep_minutes: 15, rating: 4.4 }],
       ['D_CLOSED', { id: 'D_CLOSED', restaurant_id: 'R_CLOSED', name: 'Closed Dosa', veg_type: 'veg', jain_friendly: true, spice_level: 1, allergens: [], price: 150, prep_minutes: 10, rating: 4.0 }],
       ['D_MUMBAI', { id: 'D_MUMBAI', restaurant_id: 'R_MUMBAI', name: 'Vada Pav', veg_type: 'veg', jain_friendly: true, spice_level: 2, allergens: ['gluten'], price: 100, prep_minutes: 10, rating: 4.5 }],
+      ['D_JAMUN', { id: 'D_JAMUN', restaurant_id: 'R_DESSERT', name: 'Gulab Jamun', veg_type: 'veg', jain_friendly: true, spice_level: 0, allergens: ['dairy'], price: 120, prep_minutes: 10, rating: 4.7 }],
+      ['D_PEANUT_CHIKKI', { id: 'D_PEANUT_CHIKKI', restaurant_id: 'R_DESSERT', name: 'Peanut Chikki', veg_type: 'veg', jain_friendly: true, spice_level: 0, allergens: ['peanut'], price: 90, prep_minutes: 5, rating: 4.3 }],
     ]),
     cartItems: new Map(),
     confirmations: new Map(),
@@ -308,7 +326,15 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
       const likeMatch = /d\.name ILIKE \$(\d+)/.exec(norm);
       if (likeMatch) {
         const q = String(params[Number(likeMatch[1]) - 1]).replace(/^%|%$/g, '').toLowerCase();
-        rows = rows.filter((d) => d.name.toLowerCase().includes(q));
+        const extraRestMatch = /OR d\.restaurant_id = ANY\(\$(\d+)::text\[\]\)/.exec(norm);
+        const extraRestIds = extraRestMatch
+          ? new Set(params[Number(extraRestMatch[1]) - 1] as string[])
+          : null;
+        rows = rows.filter(
+          (d) =>
+            d.name.toLowerCase().includes(q) ||
+            (extraRestIds !== null && extraRestIds.has(d.restaurant_id)),
+        );
       }
       return { rows: rows.map((d) => ({ ...d, allergens: [...d.allergens] })) as T[] };
     }
@@ -904,5 +930,32 @@ describe('order status derivation, ownership & MCP tools', () => {
       await client.close();
       await server.close();
     }
+  });
+
+  it('matches cuisine "dessert" to "Desserts" and dish_query "dessert"/"sweet" to Desserts restaurants safely', async () => {
+    const { pool } = createFakeDb();
+
+    // User u1 is veg with peanut allergy -> must see Gulab Jamun, never Peanut Chikki.
+    const byCuisine = await searchRestaurantsForUser(pool, 'u1', { cuisine: 'dessert' });
+    assert.equal(byCuisine.restaurants.length, 1);
+    assert.equal(byCuisine.restaurants[0]!.id, 'R_DESSERT');
+    assert.deepEqual(
+      byCuisine.restaurants[0]!.safe_dishes.map((d) => d.name),
+      ['Gulab Jamun'],
+    );
+
+    const byDessertQuery = await searchRestaurantsForUser(pool, 'u1', { dish_query: 'dessert' });
+    assert.equal(byDessertQuery.restaurants.length, 1);
+    assert.deepEqual(
+      byDessertQuery.restaurants[0]!.safe_dishes.map((d) => d.name),
+      ['Gulab Jamun'],
+    );
+
+    const bySweetQuery = await searchRestaurantsForUser(pool, 'u1', { dish_query: 'sweet' });
+    assert.equal(bySweetQuery.restaurants.length, 1);
+    assert.deepEqual(
+      bySweetQuery.restaurants[0]!.safe_dishes.map((d) => d.name),
+      ['Gulab Jamun'],
+    );
   });
 });

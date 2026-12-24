@@ -13,6 +13,7 @@ import {
   isAffirmativeConfirmation,
   isFallbackEligibleError,
   MAX_TOOL_STEPS,
+  parsePriceLimitDirective,
   runChatTurn,
   sanitizeErrorMessage,
   summarizeLastToolResults,
@@ -128,6 +129,7 @@ interface FakeState {
   orders: Map<string, FakeOrder>;
   chatMessages: FakeChatMessage[];
   pendingConfirmations: Map<string, FakePending>;
+  priceLimits: Map<string, number>;
   seqCounter: number;
 }
 
@@ -151,6 +153,7 @@ function cloneState(state: FakeState): FakeState {
         { ...v, extra_confirmation_reasons: [...v.extra_confirmation_reasons] },
       ]),
     ),
+    priceLimits: new Map(state.priceLimits),
     seqCounter: state.seqCounter,
   };
 }
@@ -241,6 +244,7 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
     orders: new Map(),
     chatMessages: [],
     pendingConfirmations: new Map(),
+    priceLimits: new Map(),
     seqCounter: 0,
   };
 
@@ -309,7 +313,17 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
     }
     if (sql.includes('FROM dishes d WHERE d.restaurant_id = ANY($1::text[])')) {
       const rids = new Set(params[0] as string[]);
-      const rows = [...target.dishes.values()].filter((d) => rids.has(d.restaurant_id));
+      let rows = [...target.dishes.values()].filter((d) => rids.has(d.restaurant_id));
+      const priceMatch = sql.match(/d\.price <= \$(\d+)/);
+      if (priceMatch) {
+        const maxPrice = Number(params[Number(priceMatch[1]) - 1]);
+        rows = rows.filter((d) => d.price <= maxPrice);
+      }
+      const spiceMatch = sql.match(/d\.spice_level >= \$(\d+)/);
+      if (spiceMatch) {
+        const minSpice = Number(params[Number(spiceMatch[1]) - 1]);
+        rows = rows.filter((d) => d.spice_level >= minSpice);
+      }
       return { rows: rows as T[] };
     }
 
@@ -498,6 +512,20 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
     }
     if (sql.startsWith('DELETE FROM chat_pending_confirmations WHERE user_id = $1')) {
       target.pendingConfirmations.delete(String(params[0]));
+      return { rows: [] };
+    }
+
+    // Price limits
+    if (sql.startsWith('SELECT') && sql.includes('FROM chat_price_limits WHERE user_id = $1')) {
+      const limit = target.priceLimits.get(String(params[0]));
+      return { rows: limit !== undefined ? ([{ max_price: limit }] as T[]) : [] };
+    }
+    if (sql.startsWith('INSERT INTO chat_price_limits')) {
+      target.priceLimits.set(String(params[0]), Number(params[1]));
+      return { rows: [] };
+    }
+    if (sql.startsWith('DELETE FROM chat_price_limits WHERE user_id = $1')) {
+      target.priceLimits.delete(String(params[0]));
       return { rows: [] };
     }
 
@@ -1606,5 +1634,219 @@ describe('Genie chat agent', () => {
       if (prevFallbacks === undefined) delete process.env.GEMINI_FALLBACK_MODELS;
       else process.env.GEMINI_FALLBACK_MODELS = prevFallbacks;
     }
+  });
+
+  it('parses user-stated price limits and ignores times and quantities', () => {
+    assert.deepEqual(parsePriceLimitDirective('under 150'), { kind: 'set', maxPrice: 150 });
+    assert.deepEqual(parsePriceLimitDirective('below ₹300'), { kind: 'set', maxPrice: 300 });
+    assert.deepEqual(parsePriceLimitDirective('within 500 rupees'), { kind: 'set', maxPrice: 500 });
+    assert.deepEqual(parsePriceLimitDirective('less than 200'), { kind: 'set', maxPrice: 200 });
+    assert.deepEqual(parsePriceLimitDirective('spicy under 300 in 30 minutes'), { kind: 'set', maxPrice: 300 });
+    assert.deepEqual(parsePriceLimitDirective('order something spicy under 300 that arrives in 30 minutes'), { kind: 'set', maxPrice: 300 });
+    assert.deepEqual(parsePriceLimitDirective('under 30 minutes and below ₹250'), { kind: 'set', maxPrice: 250 });
+    assert.deepEqual(parsePriceLimitDirective('₹450 max'), { kind: 'set', maxPrice: 450 });
+
+    // Must NOT treat times or quantities as prices
+    assert.deepEqual(parsePriceLimitDirective('under 30 minutes'), { kind: 'keep' });
+    assert.deepEqual(parsePriceLimitDirective('arrives within 45 mins'), { kind: 'keep' });
+    assert.deepEqual(parsePriceLimitDirective('less than 2 plates'), { kind: 'keep' });
+    assert.deepEqual(parsePriceLimitDirective('under 3 items'), { kind: 'keep' });
+    assert.deepEqual(parsePriceLimitDirective('below 4 stars'), { kind: 'keep' });
+    assert.deepEqual(parsePriceLimitDirective('make it two'), { kind: 'keep' });
+    assert.deepEqual(parsePriceLimitDirective('choose the best option'), { kind: 'keep' });
+    assert.deepEqual(parsePriceLimitDirective('choose the best safe option and show the preview'), { kind: 'keep' });
+
+    // Clear on explicit removal or unrelated new request
+    assert.deepEqual(parsePriceLimitDirective('no price limit'), { kind: 'clear' });
+    assert.deepEqual(parsePriceLimitDirective('remove the price limit'), { kind: 'clear' });
+    assert.deepEqual(parsePriceLimitDirective('forget that, order gulab jamun'), { kind: 'clear' });
+    assert.deepEqual(parsePriceLimitDirective('get me chicken biryani'), { kind: 'clear' });
+  });
+
+  it('persists price limit across "choose the best option", blocks over-limit add_to_cart/alternatives, and clears after order', async () => {
+    const { pool, state } = createFakeDb();
+
+    // Turn 1: "spicy under 300 in 30 minutes" sets limit to 300 (NOT 30).
+    let turn1Prompt = '';
+    const { adapter: turn1Model } = createScriptedModel([
+      (req) => {
+        turn1Prompt = req.systemInstruction;
+        req.onTextDelta('Found Masala Dosa (200) at Green Bowl.');
+        return {
+          text: 'Found Masala Dosa (200) at Green Bowl.',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+        };
+      },
+    ]);
+    await runChatTurn(pool, 'u1', 'spicy under 300 in 30 minutes', () => {}, {
+      model: turn1Model,
+      now: new Date('2026-01-01T10:00:00Z'),
+    });
+    assert.equal(state.priceLimits.get('u1'), 300);
+    assert.match(turn1Prompt, /max total 300/i);
+
+    // Turn 2: "choose the best option" keeps 300 active!
+    // Model tries:
+    //  1) add_to_cart D2 (price 800 > 300) -> rejected, cart unchanged
+    //  2) search_restaurants with no max_price -> only dishes <= 300 returned (D2 excluded!)
+    //  3) add_to_cart D1 (200) -> allowed
+    //  4) add_to_cart D1 again (resulting total 400 > 300) -> rejected, cart stays at 1x D1 (200)
+    //  5) preview_order -> allowed (200 <= 300)
+    const turn2Events: ChatStreamEvent[] = [];
+    const { adapter: turn2Model } = createScriptedModel([
+      () => ({
+        text: '',
+        steps: [],
+        functionCalls: [
+          { id: 't1', name: 'add_to_cart', arguments: { dish_id: 'D2', quantity: 1, mode: 'set' } },
+          { id: 't2', name: 'search_restaurants', arguments: { min_spice: 2 } },
+        ],
+        usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+      }),
+      (req) => {
+        const res1 = JSON.stringify(req.input[req.input.length - 2]);
+        const res2 = JSON.stringify(req.input[req.input.length - 1]);
+        assert.match(res1, /PRICE_LIMIT_EXCEEDED/);
+        // D2 (800) must NOT appear in alternatives search result.
+        assert.doesNotMatch(res2, /Royal Vegan Thali/);
+        assert.match(res2, /Masala Dosa/);
+        return {
+          text: '',
+          steps: [],
+          functionCalls: [
+            { id: 't3', name: 'add_to_cart', arguments: { dish_id: 'D1', quantity: 1, mode: 'set' } },
+            { id: 't4', name: 'add_to_cart', arguments: { dish_id: 'D1', quantity: 1, mode: 'add' } },
+          ],
+          usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+        };
+      },
+      (req) => {
+        const res4 = JSON.stringify(req.input[req.input.length - 1]);
+        assert.match(res4, /PRICE_LIMIT_EXCEEDED/);
+        assert.match(res4, /400/);
+        return {
+          text: '',
+          steps: [],
+          functionCalls: [{ id: 't5', name: 'preview_order', arguments: {} }],
+          usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+        };
+      },
+      (req) => {
+        req.onTextDelta('Preview ready: 1x Masala Dosa for 200.');
+        return {
+          text: 'Preview ready: 1x Masala Dosa for 200.',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+        };
+      },
+    ]);
+
+    await runChatTurn(pool, 'u1', 'choose the best option', (e) => turn2Events.push(e), {
+      model: turn2Model,
+      now: new Date('2026-01-01T10:01:00Z'),
+    });
+
+    assert.equal(state.cartItems.get('u1:D2'), undefined);
+    assert.equal(state.cartItems.get('u1:D1')?.quantity, 1);
+    assert.ok(state.pendingConfirmations.get('u1'));
+    assert.equal(state.priceLimits.get('u1'), 300);
+
+    // Turn 3: confirm "yes" places order and clears the stored price limit!
+    const { adapter: shouldNotRun } = createScriptedModel([]);
+    await runChatTurn(pool, 'u1', 'yes', () => {}, {
+      model: shouldNotRun,
+      now: new Date('2026-01-01T10:02:00Z'),
+    });
+    assert.equal(state.orders.size, 1);
+    assert.equal(state.priceLimits.get('u1'), undefined);
+  });
+
+  it('refuses preview and confirmation above active price limit and supports replacing or clearing it', async () => {
+    const { pool, state } = createFakeDb();
+
+    // Seed an existing cart item D1 (200) and pending confirmation (200).
+    state.cartItems.set('u1:D1', { user_id: 'u1', restaurant_id: 'R1', dish_id: 'D1', quantity: 1 });
+    state.priceLimits.set('u1', 300);
+
+    // New limit "under 150" replaces 300 and blocks preview_order on the 200 cart.
+    const events: ChatStreamEvent[] = [];
+    const { adapter } = createScriptedModel([
+      () => ({
+        text: '',
+        steps: [],
+        functionCalls: [{ id: 'p1', name: 'preview_order', arguments: {} }],
+        usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 },
+      }),
+      (req) => {
+        const prevRes = JSON.stringify(req.input[req.input.length - 1]);
+        assert.match(prevRes, /PRICE_LIMIT_EXCEEDED/);
+        req.onTextDelta('No safe option is within 150.');
+        return {
+          text: 'No safe option is within 150.',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 },
+        };
+      },
+    ]);
+
+    await runChatTurn(pool, 'u1', 'show preview under 150', (e) => events.push(e), {
+      model: adapter,
+      now: new Date('2026-01-01T10:00:00Z'),
+    });
+    assert.equal(state.priceLimits.get('u1'), 150);
+    assert.equal(state.pendingConfirmations.get('u1'), undefined);
+    const previewToolRes = events.find((e) => e.event === 'tool_result' && e.data.name === 'preview_order');
+    assert.ok(previewToolRes && previewToolRes.event === 'tool_result');
+    assert.equal(previewToolRes.data.ok, false);
+
+    // If a stale pending preview exists above the active limit, confirmPendingOrder refuses to place it.
+    state.pendingConfirmations.set('u1', {
+      user_id: 'u1',
+      confirmation_id: 'stale-conf',
+      preview_payload: {
+        confirmation_id: 'stale-conf',
+        expires_at: '2026-01-01T10:10:00Z',
+        restaurant_id: 'R1',
+        restaurant_name: 'Green Bowl',
+        items: [{ dish_id: 'D1', name: 'Masala Dosa', quantity: 1, unit_price: 200, line_total: 200, prep_minutes: 15 }],
+        total: 200,
+        eta_minutes: 20,
+        requires_extra_confirmation: false,
+        extra_confirmation_reasons: [],
+      },
+      requires_extra_confirmation: false,
+      extra_confirmation_reasons: [],
+      awaiting_high_value_confirm: false,
+      expires_at: new Date('2026-01-01T10:10:00Z'),
+    });
+    const confirmEvents: ChatStreamEvent[] = [];
+    await confirmPendingOrder(pool, 'u1', (e) => confirmEvents.push(e), {
+      now: new Date('2026-01-01T10:01:00Z'),
+    });
+    assert.equal(state.orders.size, 0);
+    assert.equal(state.pendingConfirmations.get('u1'), undefined);
+    assert.ok(confirmEvents.some((e) => e.event === 'text' && /exceeds your stated price limit of 150/i.test(e.data.delta)));
+
+    // Unrelated new request clears the stored price limit.
+    const { adapter: resetModel } = createScriptedModel([
+      (req) => {
+        req.onTextDelta('Looking up chicken biryani.');
+        return {
+          text: 'Looking up chicken biryani.',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        };
+      },
+    ]);
+    await runChatTurn(pool, 'u1', 'get me chicken biryani', () => {}, {
+      model: resetModel,
+      now: new Date('2026-01-01T10:02:00Z'),
+    });
+    assert.equal(state.priceLimits.get('u1'), undefined);
   });
 });

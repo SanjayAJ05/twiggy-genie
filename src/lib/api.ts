@@ -215,13 +215,23 @@ export interface ChatHistoryResponse {
 }
 
 export type ChatStreamEvent =
+  | { event: 'status'; data: { stage: string; label: string } }
   | { event: 'text'; data: { delta: string } }
   | { event: 'tool_call'; data: { id: string; name: string; args: Record<string, unknown> } }
   | { event: 'tool_result'; data: { id: string; name: string; ok: boolean; result: unknown } }
   | { event: 'cart'; data: CartView }
   | { event: 'preview'; data: PendingConfirmationState | null }
   | { event: 'order'; data: OrderView }
-  | { event: 'error'; data: { code: string; message: string } }
+  | {
+      event: 'error';
+      data: {
+        code: string;
+        message: string;
+        stage?: string;
+        name?: string;
+        status?: number | null;
+      };
+    }
   | {
       event: 'done';
       data: {

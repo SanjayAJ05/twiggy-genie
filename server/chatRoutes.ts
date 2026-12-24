@@ -3,11 +3,15 @@ import { z } from 'zod';
 import { requireSameOrigin, requireSession } from './authRoutes.ts';
 import {
   confirmPendingOrder,
+  diagnoseGeminiModel,
   getChatHistory,
   runChatTurn,
   type ChatStreamEvent,
 } from './chatAgent.ts';
 import { getDbPool } from './db.ts';
+
+export const SSE_PADDING_BYTES = 2048;
+export const SSE_HEARTBEAT_MS = 10_000;
 
 interface SessionUser {
   id: string;
@@ -18,24 +22,68 @@ const chatInputSchema = z.object({
   message: z.string().trim().min(1).max(2000),
 });
 
-function setupSse(res: Response): (event: ChatStreamEvent) => void {
+export interface SseWriterLike {
+  setHeader(name: string, value: string): unknown;
+  flushHeaders?(): void;
+  write(chunk: string): unknown;
+  readonly writableEnded: boolean;
+}
+
+export function setupSse(
+  res: SseWriterLike,
+  options?: { heartbeatMs?: number },
+): {
+  emit: (event: ChatStreamEvent) => void;
+  closeHeartbeat: () => void;
+} {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
-  return (payload: ChatStreamEvent) => {
+  // Write an immediate first chunk (>2 KB) so proxies flush headers & events without buffering.
+  res.write(`: connected ${' '.repeat(SSE_PADDING_BYTES)}\n\n`);
+
+  const heartbeatMs = options?.heartbeatMs ?? SSE_HEARTBEAT_MS;
+  const heartbeat = setInterval(() => {
+    if (res.writableEnded) {
+      clearInterval(heartbeat);
+      return;
+    }
+    res.write(': ping\n\n');
+  }, heartbeatMs);
+  heartbeat.unref?.();
+
+  const closeHeartbeat = () => {
+    clearInterval(heartbeat);
+  };
+
+  const emit = (payload: ChatStreamEvent) => {
     if (res.writableEnded) {
       return;
     }
     res.write(`event: ${payload.event}\n`);
     res.write(`data: ${JSON.stringify(payload.data)}\n\n`);
   };
+
+  return { emit, closeHeartbeat };
 }
 
 export function registerChatRoutes(app: Express): void {
   const jsonParser = express.json({ limit: '100kb' });
+
+  app.get('/api/chat/diagnose', requireSession, async (_req: Request, res: Response) => {
+    const result = await diagnoseGeminiModel();
+    const httpStatus = result.ok
+      ? 200
+      : result.error?.status === 503
+        ? 503
+        : result.error?.status === 504
+          ? 504
+          : 502;
+    res.status(httpStatus).json(result);
+  });
 
   app.get('/api/chat/history', requireSession, async (_req: Request, res: Response) => {
     const user = res.locals.sessionUser as SessionUser;
@@ -82,10 +130,21 @@ export function registerChatRoutes(app: Express): void {
         return;
       }
 
-      const emit = setupSse(res);
+      const disconnectController = new AbortController();
+      const { emit, closeHeartbeat } = setupSse(res);
+      res.on('close', () => {
+        closeHeartbeat();
+        if (!res.writableEnded && !disconnectController.signal.aborted) {
+          disconnectController.abort(new Error('Client disconnected'));
+        }
+      });
+
       try {
-        await runChatTurn(pool, user.id, parsed.data.message, emit);
+        await runChatTurn(pool, user.id, parsed.data.message, emit, {
+          signal: disconnectController.signal,
+        });
       } finally {
+        closeHeartbeat();
         if (!res.writableEnded) {
           res.end();
         }
@@ -105,10 +164,21 @@ export function registerChatRoutes(app: Express): void {
         return;
       }
 
-      const emit = setupSse(res);
+      const disconnectController = new AbortController();
+      const { emit, closeHeartbeat } = setupSse(res);
+      res.on('close', () => {
+        closeHeartbeat();
+        if (!res.writableEnded && !disconnectController.signal.aborted) {
+          disconnectController.abort(new Error('Client disconnected'));
+        }
+      });
+
       try {
-        await confirmPendingOrder(pool, user.id, emit);
+        await confirmPendingOrder(pool, user.id, emit, {
+          signal: disconnectController.signal,
+        });
       } finally {
+        closeHeartbeat();
         if (!res.writableEnded) {
           res.end();
         }
@@ -116,3 +186,4 @@ export function registerChatRoutes(app: Express): void {
     },
   );
 }
+

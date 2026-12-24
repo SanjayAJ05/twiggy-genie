@@ -35,6 +35,7 @@ interface DisplayMessage {
   role: 'user' | 'assistant';
   content: string;
   tool_calls: LiveToolTrace[];
+  isError?: boolean;
   input_tokens?: number;
   output_tokens?: number;
   total_tokens?: number;
@@ -166,6 +167,7 @@ export function ChatPage() {
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
+  const [statusLabel, setStatusLabel] = useState('Starting…');
   const [refreshingOrders, setRefreshingOrders] = useState(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -209,6 +211,7 @@ export function ChatPage() {
   ) {
     setError(null);
     setSending(true);
+    setStatusLabel('Connecting…');
 
     const tempUserId = `user-${Date.now()}`;
     const tempAssistantId = `assistant-${Date.now()}`;
@@ -223,7 +226,9 @@ export function ChatPage() {
     let streamErrored = false;
 
     const handleEvent = (evt: ChatStreamEvent) => {
-      if (evt.event === 'text') {
+      if (evt.event === 'status') {
+        setStatusLabel(evt.data.label || `${evt.data.stage}…`);
+      } else if (evt.event === 'text') {
         receivedStreamContent = true;
         setMessages((prev) =>
           prev.map((m) =>
@@ -278,7 +283,27 @@ export function ChatPage() {
         });
       } else if (evt.event === 'error') {
         streamErrored = true;
-        setError(evt.data.message);
+        receivedStreamContent = true;
+        const metaParts = [
+          evt.data.stage ? `stage: ${evt.data.stage}` : null,
+          evt.data.name ? evt.data.name : null,
+          typeof evt.data.status === 'number' ? `HTTP ${evt.data.status}` : null,
+        ].filter(Boolean);
+        const formatted = metaParts.length > 0
+          ? `[${metaParts.join(' · ')}] ${evt.data.message}`
+          : evt.data.message;
+        setError(formatted);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === tempAssistantId
+              ? {
+                  ...m,
+                  isError: true,
+                  content: m.content ? `${m.content}\n\n${formatted}` : formatted,
+                }
+              : m,
+          ),
+        );
       } else if (evt.event === 'done') {
         setMessages((prev) =>
           prev.map((m) =>
@@ -379,27 +404,38 @@ export function ChatPage() {
             </div>
           )}
 
-          {messages.map((msg) => (
-            <div
-              key={msg.id}
-              className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
-            >
-              <div className="w-full max-w-[88%]">
-                {msg.role === 'assistant' && msg.tool_calls.length > 0 && (
-                  <ToolTraceList traces={msg.tool_calls} />
-                )}
-                <div
-                  className={
-                    msg.role === 'user'
-                      ? 'ml-auto w-fit max-w-full rounded-lg bg-neutral-900 px-3.5 py-2 text-sm text-white whitespace-pre-wrap'
-                      : 'rounded-lg border border-neutral-200 bg-neutral-50 px-3.5 py-2.5 text-sm text-neutral-900 whitespace-pre-wrap'
-                  }
-                >
-                  {msg.content || (msg.role === 'assistant' && sending ? 'Thinking…' : '')}
+          {messages.map((msg, msgIdx) => {
+            const isActiveStream =
+              msg.role === 'assistant' && sending && msgIdx === messages.length - 1;
+            const hasContent = msg.content.trim().length > 0;
+            const hasTools = msg.role === 'assistant' && msg.tool_calls.length > 0;
+            if (msg.role === 'assistant' && !hasContent && !hasTools && !msg.isError && !isActiveStream) {
+              return null;
+            }
+            return (
+              <div
+                key={msg.id}
+                className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+              >
+                <div className="w-full max-w-[88%]">
+                  {hasTools && <ToolTraceList traces={msg.tool_calls} />}
+                  {(hasContent || msg.isError || isActiveStream) && (
+                    <div
+                      className={
+                        msg.role === 'user'
+                          ? 'ml-auto w-fit max-w-full rounded-lg bg-neutral-900 px-3.5 py-2 text-sm text-white whitespace-pre-wrap'
+                          : msg.isError
+                            ? 'rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-800 whitespace-pre-wrap'
+                            : 'rounded-lg border border-neutral-200 bg-neutral-50 px-3.5 py-2.5 text-sm text-neutral-900 whitespace-pre-wrap'
+                      }
+                    >
+                      {hasContent ? msg.content : statusLabel}
+                    </div>
+                  )}
                 </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
 
           {pending && (
             <div className="rounded-lg border border-neutral-300 bg-white p-4 shadow-xs">

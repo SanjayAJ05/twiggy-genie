@@ -772,6 +772,7 @@ export async function addToCart(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [userId]);
 
     if (mode === 'set' && quantity === 0) {
       await client.query(
@@ -1023,6 +1024,7 @@ export async function placeOrder(
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [userId]);
 
     const confResult = await client.query<ConfirmationRecord>(
       `SELECT

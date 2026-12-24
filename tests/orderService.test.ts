@@ -213,27 +213,24 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
     orders: new Map(),
   };
 
-  // Async mutex simulating PostgreSQL row-level FOR UPDATE locking.
-  let txLock = Promise.resolve();
-  let lockChainRelease: (() => void) | null = null;
+  // Per-key lock queues simulating PostgreSQL advisory locks and FOR UPDATE row locks.
+  const lockChains = new Map<string, Promise<void>>();
 
-  async function acquireLock(): Promise<void> {
+  async function acquireKeyLock(key: string): Promise<() => void> {
     let release!: () => void;
     const next = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const prev = txLock;
-    txLock = next;
+    const prev = lockChains.get(key) ?? Promise.resolve();
+    const tail = prev.then(() => next);
+    lockChains.set(key, tail);
     await prev;
-    lockChainRelease = release;
-  }
-
-  function releaseLock(): void {
-    if (lockChainRelease) {
-      const fn = lockChainRelease;
-      lockChainRelease = null;
-      fn();
-    }
+    return () => {
+      release();
+      if (lockChains.get(key) === tail) {
+        lockChains.delete(key);
+      }
+    };
   }
 
   function execute<T>(sql: string, params: unknown[] = [], target: FakeState): DbQueryResult<T> {
@@ -241,6 +238,10 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
 
     if (/description/i.test(norm)) {
       throw new Error('Forbidden: SQL query must never touch description column');
+    }
+
+    if (norm.startsWith('SELECT pg_advisory_xact_lock(hashtext($1))')) {
+      return { rows: [] };
     }
 
     if (norm.startsWith('SELECT user_id, city, address, lat, lng, diet, allergens, budget FROM profiles')) {
@@ -455,42 +456,91 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
     async connect(): Promise<DbClient> {
       let inTx = false;
       let txState: FakeState | null = null;
+      const heldKeys = new Set<string>();
+      const releaseFns: Array<() => void> = [];
+      let txOps: Array<(target: FakeState) => void> = [];
+
+      const lockKey = async (key: string): Promise<void> => {
+        if (heldKeys.has(key)) return;
+        const release = await acquireKeyLock(key);
+        heldKeys.add(key);
+        releaseFns.push(release);
+        // Simulate READ COMMITTED: after waiting on a lock, re-snapshot committed state
+        // and replay this transaction's own uncommitted writes.
+        if (inTx) {
+          const refreshed = cloneState(state);
+          for (const op of txOps) op(refreshed);
+          txState = refreshed;
+        }
+      };
+
+      const releaseAll = (): void => {
+        while (releaseFns.length > 0) {
+          releaseFns.pop()!();
+        }
+        heldKeys.clear();
+        txOps = [];
+      };
+
       return {
         async query<T>(sql: string, params?: unknown[]): Promise<DbQueryResult<T>> {
-          const trimmed = sql.trim().toUpperCase();
+          const norm = sql.replace(/\s+/g, ' ').trim();
+          const trimmed = norm.toUpperCase();
           if (trimmed === 'BEGIN') {
-            await acquireLock();
             inTx = true;
             txState = cloneState(state);
+            txOps = [];
             return { rows: [] };
           }
           if (trimmed === 'COMMIT') {
-            if (txState) {
-              state.profiles = txState.profiles;
-              state.restaurants = txState.restaurants;
-              state.dishes = txState.dishes;
-              state.cartItems = txState.cartItems;
-              state.confirmations = txState.confirmations;
-              state.orders = txState.orders;
+            if (txOps.length > 0) {
+              for (const op of txOps) op(state);
             }
             inTx = false;
             txState = null;
-            releaseLock();
+            releaseAll();
             return { rows: [] };
           }
           if (trimmed === 'ROLLBACK') {
             inTx = false;
             txState = null;
-            releaseLock();
+            releaseAll();
             return { rows: [] };
           }
-          return execute<T>(sql, params, inTx && txState ? txState : state);
+
+          // Acquire locks modeled faithfully after PostgreSQL.
+          if (inTx) {
+            if (norm.startsWith('SELECT pg_advisory_xact_lock(hashtext($1))')) {
+              await lockKey(`advisory:${String(params?.[0])}`);
+            } else if (norm.includes('FROM order_confirmations WHERE id = $1') && norm.includes('FOR UPDATE')) {
+              await lockKey(`conf:${String(params?.[0])}`);
+            } else if (norm.includes('FROM orders WHERE id = $1 AND user_id = $2') && norm.includes('FOR UPDATE')) {
+              await lockKey(`order:${String(params?.[0])}`);
+            } else if (norm.includes('FROM cart_items WHERE user_id = $1') && norm.includes('FOR UPDATE')) {
+              await lockKey(`cart:${String(params?.[0])}`);
+            }
+          }
+
+          const isWrite =
+            trimmed.startsWith('INSERT ') ||
+            trimmed.startsWith('UPDATE ') ||
+            trimmed.startsWith('DELETE ');
+          if (inTx && txState) {
+            if (isWrite) {
+              const p = params ? [...params] : [];
+              txOps.push((target) => {
+                execute(sql, p, target);
+              });
+            }
+            return execute<T>(sql, params, txState);
+          }
+          return execute<T>(sql, params, state);
         },
         release(): void {
           if (inTx) {
             inTx = false;
             txState = null;
-            releaseLock();
+            releaseAll();
           }
         },
       };
@@ -709,6 +759,31 @@ describe('preview_order, place_order confirmations & concurrency', () => {
     if (rejected[0].status === 'rejected') {
       assert.ok(rejected[0].reason instanceof OrderServiceError);
       assert.equal(rejected[0].reason.code, 'CONFIRMATION_ALREADY_USED');
+    }
+  });
+
+  it('creates only one order when two different confirmation ids are placed simultaneously', async () => {
+    const { pool, state } = createFakeDb();
+    const t0 = new Date('2026-12-23T10:00:00Z');
+
+    await addToCart(pool, 'u1', { dish_id: 'D_VEG_JAIN', quantity: 1, mode: 'set' }, { now: t0 });
+    const preview1 = await previewOrder(pool, 'u1', { now: t0 });
+    const preview2 = await previewOrder(pool, 'u1', { now: t0 });
+    assert.notEqual(preview1.confirmation_id, preview2.confirmation_id);
+
+    const [a, b] = await Promise.allSettled([
+      placeOrder(pool, 'u1', { confirmation_id: preview1.confirmation_id }, { now: t0 }),
+      placeOrder(pool, 'u1', { confirmation_id: preview2.confirmation_id }, { now: t0 }),
+    ]);
+
+    const fulfilled = [a, b].filter((r) => r.status === 'fulfilled');
+    const rejected = [a, b].filter((r) => r.status === 'rejected');
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.equal(state.orders.size, 1);
+    if (rejected[0].status === 'rejected') {
+      assert.ok(rejected[0].reason instanceof OrderServiceError);
+      assert.equal(rejected[0].reason.code, 'EMPTY_CART');
     }
   });
 });

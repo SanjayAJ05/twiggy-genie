@@ -15,6 +15,7 @@ import {
 } from './orderService.ts';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-helium';
+export const DEFAULT_FALLBACK_MODELS = ['gemini-3.8-flash'] as const;
 export const DEFAULT_THINKING_LEVEL = 'low' as const;
 export const MAX_TOOL_STEPS = 8;
 export const GEMINI_TIMEOUT_MS = 45_000;
@@ -240,6 +241,7 @@ export type ChatStreamEvent =
       event: 'done';
       data: {
         message_id: string;
+        model?: string;
         input_tokens: number;
         output_tokens: number;
         total_tokens: number;
@@ -285,6 +287,7 @@ export interface ChatModelAdapter {
 
 export interface ChatOptions {
   model?: ChatModelAdapter;
+  fallbackModels?: ChatModelAdapter[];
   now?: Date;
   sleep?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
@@ -297,6 +300,7 @@ export interface StoredChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  model: string;
   tool_calls: ChatToolTraceEntry[];
   input_tokens: number;
   output_tokens: number;
@@ -326,6 +330,7 @@ interface ChatMessageRow {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  model?: string | null;
   tool_calls: ChatToolTraceEntry[] | string;
   input_tokens: number;
   output_tokens: number;
@@ -383,6 +388,34 @@ function getModelName(): string {
   return process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
 }
 
+export function getFallbackModelNames(): string[] {
+  const raw = process.env.GEMINI_FALLBACK_MODELS;
+  if (raw === undefined) {
+    return [...DEFAULT_FALLBACK_MODELS];
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return [...DEFAULT_FALLBACK_MODELS];
+  }
+  return trimmed
+    .split(',')
+    .map((m) => m.trim())
+    .filter((m) => m.length > 0);
+}
+
+export function getModelChain(): string[] {
+  const ordered = [getModelName(), ...getFallbackModelNames()];
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const name of ordered) {
+    if (!seen.has(name)) {
+      seen.add(name);
+      unique.push(name);
+    }
+  }
+  return unique;
+}
+
 function sanitizeJsonSchema(schema: unknown): Record<string, unknown> {
   if (!schema || typeof schema !== 'object') {
     return { type: 'object', properties: {} };
@@ -402,6 +435,30 @@ function isRateLimitError(error: unknown): boolean {
   }
   const message = typeof record.message === 'string' ? record.message : '';
   return /\b429\b|RESOURCE_EXHAUSTED|rate limit|quota/i.test(message);
+}
+
+export function isFallbackEligibleError(error: unknown): boolean {
+  if (error instanceof StageTimeoutError) {
+    return true;
+  }
+  if (isRateLimitError(error)) {
+    return true;
+  }
+  const name = error instanceof Error ? error.name : '';
+  if (name === 'TimeoutError') {
+    return true;
+  }
+  const status = getHttpStatus(error);
+  if (status !== null && (status === 429 || status === 503 || (status >= 500 && status <= 599))) {
+    return true;
+  }
+  if (error && typeof error === 'object') {
+    const code = (error as { code?: unknown }).code;
+    if (code === 'UNAVAILABLE' || code === 'DEADLINE_EXCEEDED' || code === 'INTERNAL') {
+      return true;
+    }
+  }
+  return false;
 }
 
 function toIsoString(value: Date | string): string {
@@ -811,7 +868,7 @@ export async function consumeInteractionStream(
   return { text: fullText, steps, functionCalls, usage };
 }
 
-function createGeminiModelAdapter(): ChatModelAdapter | null {
+function createGeminiModelAdapter(explicitModelName?: string): ChatModelAdapter | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     return null;
@@ -820,7 +877,7 @@ function createGeminiModelAdapter(): ChatModelAdapter | null {
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
-  const modelName = getModelName();
+  const modelName = explicitModelName?.trim() || getModelName();
 
   return {
     modelName,
@@ -868,34 +925,25 @@ function createGeminiModelAdapter(): ChatModelAdapter | null {
   };
 }
 
-export async function diagnoseGeminiModel(options?: {
-  timeoutMs?: number;
-}): Promise<{
+export interface ModelDiagnoseResult {
   ok: boolean;
   model: string;
   thinking_level: string;
   latency_ms: number;
   text?: string;
   error?: { name: string; status: number | null; code: string; message: string };
-}> {
-  const model = getModelName();
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    return {
-      ok: false,
-      model,
-      thinking_level: DEFAULT_THINKING_LEVEL,
-      latency_ms: 0,
-      error: {
-        name: 'ConfigurationError',
-        status: 503,
-        code: 'MODEL_NOT_CONFIGURED',
-        message: 'GEMINI_API_KEY is not configured on the server.',
-      },
-    };
-  }
+}
 
-  const timeoutMs = options?.timeoutMs ?? GEMINI_TIMEOUT_MS;
+export interface DiagnoseSummary extends ModelDiagnoseResult {
+  primary: ModelDiagnoseResult;
+  fallbacks: ModelDiagnoseResult[];
+}
+
+async function probeSingleGeminiModel(
+  model: string,
+  timeoutMs: number,
+  apiKey: string,
+): Promise<ModelDiagnoseResult> {
   const startedAt = Date.now();
   const ai = new GoogleGenAI({
     apiKey,
@@ -946,14 +994,74 @@ export async function diagnoseGeminiModel(options?: {
   }
 }
 
+export async function diagnoseGeminiModel(options?: {
+  timeoutMs?: number;
+  probe?: (model: string, timeoutMs: number) => Promise<ModelDiagnoseResult>;
+}): Promise<DiagnoseSummary> {
+  const chain = getModelChain();
+  const primaryModel = chain[0] ?? DEFAULT_GEMINI_MODEL;
+  const fallbackNames = chain.slice(1);
+  const timeoutMs = options?.timeoutMs ?? GEMINI_TIMEOUT_MS;
+
+  const probe = options?.probe
+    ? options.probe
+    : (model: string, ms: number): Promise<ModelDiagnoseResult> => {
+        const apiKey = process.env.GEMINI_API_KEY?.trim();
+        if (!apiKey) {
+          return Promise.resolve({
+            ok: false,
+            model,
+            thinking_level: DEFAULT_THINKING_LEVEL,
+            latency_ms: 0,
+            error: {
+              name: 'ConfigurationError',
+              status: 503,
+              code: 'MODEL_NOT_CONFIGURED',
+              message: 'GEMINI_API_KEY is not configured on the server.',
+            },
+          });
+        }
+        return probeSingleGeminiModel(model, ms, apiKey);
+      };
+
+  const primary = await probe(primaryModel, timeoutMs);
+  const fallbacks: ModelDiagnoseResult[] = [];
+  for (const fallbackModel of fallbackNames) {
+    fallbacks.push(await probe(fallbackModel, timeoutMs));
+  }
+
+  return {
+    ...primary,
+    ok: primary.ok || fallbacks.some((r) => r.ok),
+    primary,
+    fallbacks,
+  };
+}
+
+function buildAdapterChain(options?: ChatOptions): ChatModelAdapter[] {
+  if (options?.model) {
+    return [options.model, ...(options.fallbackModels ?? [])];
+  }
+  const adapters: ChatModelAdapter[] = [];
+  for (const modelName of getModelChain()) {
+    const adapter = createGeminiModelAdapter(modelName);
+    if (adapter) {
+      adapters.push(adapter);
+    }
+  }
+  return adapters;
+}
+
 async function runModelWithRetry(
   adapter: ChatModelAdapter,
   request: ModelTurnRequest,
   sleep: (ms: number) => Promise<void>,
   timeoutMs: number,
   parentSignal?: AbortSignal,
-): Promise<ModelTurnResult> {
+  allowRetries = true,
+): Promise<{ result: ModelTurnResult; streamedAny: boolean }> {
   let attempt = 0;
+  let streamedAny = false;
   while (true) {
     const { controller, didTimeout, cleanup } = createLinkedAbortController(
       timeoutMs,
@@ -962,11 +1070,16 @@ async function runModelWithRetry(
     try {
       const turnRequest: ModelTurnRequest = {
         ...request,
+        model: adapter.modelName,
         signal: controller.signal,
         timeoutMs,
         thinkingLevel: DEFAULT_THINKING_LEVEL,
+        onTextDelta: (delta: string) => {
+          streamedAny = true;
+          request.onTextDelta(delta);
+        },
       };
-      return await withTimeout(
+      const result = await withTimeout(
         adapter.runTurn(turnRequest),
         timeoutMs,
         'model',
@@ -976,18 +1089,30 @@ async function runModelWithRetry(
           }
         },
       );
+      return { result, streamedAny };
     } catch (error) {
       if (didTimeout() || error instanceof StageTimeoutError) {
-        throw error instanceof StageTimeoutError
-          ? error
-          : new StageTimeoutError('model', timeoutMs);
+        const timeoutErr =
+          error instanceof StageTimeoutError
+            ? error
+            : new StageTimeoutError('model', timeoutMs);
+        (timeoutErr as Error & { streamedAny?: boolean }).streamedAny = streamedAny;
+        throw timeoutErr;
       }
       if (parentSignal?.aborted) {
         const abortErr = new Error('Client disconnected');
         abortErr.name = 'AbortError';
         throw abortErr;
       }
-      if (!isRateLimitError(error) || attempt >= MAX_RATE_LIMIT_RETRIES) {
+      if (
+        !allowRetries ||
+        streamedAny ||
+        !isRateLimitError(error) ||
+        attempt >= MAX_RATE_LIMIT_RETRIES
+      ) {
+        if (error && typeof error === 'object') {
+          (error as { streamedAny?: boolean }).streamedAny = streamedAny;
+        }
         throw error;
       }
       const delayMs = RETRY_BASE_DELAY_MS * Math.pow(2, attempt);
@@ -997,6 +1122,54 @@ async function runModelWithRetry(
       cleanup();
     }
   }
+}
+
+async function runModelWithFallback(
+  candidates: ChatModelAdapter[],
+  request: ModelTurnRequest,
+  options: {
+    sleep: (ms: number) => Promise<void>;
+    timeoutMs: number;
+    parentSignal?: AbortSignal;
+    onFallback?: (failedModel: string, nextModel: string, error: unknown) => void;
+  },
+): Promise<{ result: ModelTurnResult; adapter: ChatModelAdapter }> {
+  const hasMultiple = candidates.length > 1;
+  let lastError: unknown;
+
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const adapter = candidates[idx]!;
+    const isLast = idx === candidates.length - 1;
+    try {
+      // Only perform multi-attempt 429 retry when there is a single candidate (no fallback left).
+      const { result } = await runModelWithRetry(
+        adapter,
+        request,
+        options.sleep,
+        options.timeoutMs,
+        options.parentSignal,
+        !hasMultiple,
+      );
+      return { result, adapter };
+    } catch (error) {
+      lastError = error;
+      const streamedAny = Boolean(
+        error && typeof error === 'object' && (error as { streamedAny?: boolean }).streamedAny,
+      );
+      if (
+        isLast ||
+        streamedAny ||
+        options.parentSignal?.aborted ||
+        !isFallbackEligibleError(error)
+      ) {
+        throw error;
+      }
+      const nextAdapter = candidates[idx + 1]!;
+      options.onFallback?.(adapter.modelName, nextAdapter.modelName, error);
+    }
+  }
+
+  throw lastError ?? new Error('All configured models failed.');
 }
 
 export async function addAllergiesForUser(
@@ -1117,6 +1290,7 @@ async function saveChatMessage(
   role: 'user' | 'assistant',
   content: string,
   meta?: {
+    model?: string;
     toolCalls?: ChatToolTraceEntry[];
     inputTokens?: number;
     outputTokens?: number;
@@ -1129,14 +1303,15 @@ async function saveChatMessage(
   const createdAt = meta?.now ?? new Date();
   await pool.query(
     `INSERT INTO chat_messages (
-      id, user_id, role, content, tool_calls,
+      id, user_id, role, content, model, tool_calls,
       input_tokens, output_tokens, total_tokens, latency_ms, created_at
-    ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)`,
+    ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)`,
     [
       id,
       userId,
       role,
       content,
+      meta?.model ?? '',
       JSON.stringify(meta?.toolCalls ?? []),
       meta?.inputTokens ?? 0,
       meta?.outputTokens ?? 0,
@@ -1438,7 +1613,7 @@ export async function getChatHistory(
   const now = options?.now ?? new Date();
   const msgRes = await pool.query<ChatMessageRow>(
     `SELECT
-      id, role, content, tool_calls,
+      id, role, content, model, tool_calls,
       input_tokens, output_tokens, total_tokens, latency_ms, created_at
     FROM chat_messages
     WHERE user_id = $1
@@ -1449,6 +1624,7 @@ export async function getChatHistory(
     id: row.id,
     role: row.role,
     content: row.content,
+    model: row.model ?? '',
     tool_calls: parseJsonValue<ChatToolTraceEntry[]>(row.tool_calls, []),
     input_tokens: row.input_tokens,
     output_tokens: row.output_tokens,
@@ -1521,8 +1697,8 @@ export async function runChatTurn(
       emit({ event: 'preview', data: null });
     }
 
-    const modelAdapter = options?.model ?? createGeminiModelAdapter();
-    if (!modelAdapter) {
+    const adapterChain = buildAdapterChain(options);
+    if (adapterChain.length === 0) {
       emit({
         event: 'error',
         data: {
@@ -1606,6 +1782,10 @@ export async function runChatTurn(
     let toolStepsUsed = 0;
     let previewJustSaved: PendingConfirmationState | null = null;
 
+    let lockedAdapter: ChatModelAdapter | null = null;
+    let modelUsed = '';
+    let turnHasToolSteps = false;
+
     currentStage = 'tools';
     emit({ event: 'status', data: { stage: 'tools', label: 'Loading tools…' } });
 
@@ -1634,10 +1814,13 @@ export async function runChatTurn(
           currentStage = 'model';
           emit({ event: 'status', data: { stage: 'model', label: 'Asking Genie…' } });
 
-          const result = await runModelWithRetry(
-            modelAdapter,
+          // Keep thought signatures valid: once tool steps exist, never switch models mid-turn.
+          const candidates = turnHasToolSteps && lockedAdapter ? [lockedAdapter] : adapterChain;
+
+          const { result, adapter: chosenAdapter } = await runModelWithFallback(
+            candidates,
             {
-              model: modelAdapter.modelName,
+              model: candidates[0]!.modelName,
               systemInstruction,
               input: [...baseInput, ...turnSteps],
               tools: modelTools,
@@ -1646,10 +1829,23 @@ export async function runChatTurn(
                 emit({ event: 'text', data: { delta } });
               },
             },
-            sleep,
-            geminiTimeoutMs,
-            options?.signal,
+            {
+              sleep,
+              timeoutMs: geminiTimeoutMs,
+              parentSignal: options?.signal,
+              onFallback: (_failedModel, nextModel) => {
+                emit({
+                  event: 'status',
+                  data: {
+                    stage: 'model',
+                    label: `Retrying with ${nextModel}…`,
+                  },
+                });
+              },
+            },
           );
+
+          modelUsed = chosenAdapter.modelName;
 
           inputTokens += result.usage.inputTokens;
           outputTokens += result.usage.outputTokens;
@@ -1664,6 +1860,10 @@ export async function runChatTurn(
           if (result.functionCalls.length === 0) {
             break;
           }
+
+          // Lock to this model so thought signatures from tool steps stay valid on follow-up calls.
+          lockedAdapter = chosenAdapter;
+          turnHasToolSteps = true;
 
           if (toolStepsUsed >= MAX_TOOL_STEPS) {
             const capNote = '\n\nI reached the maximum number of tool steps for this message. Let me know how you would like to continue.';
@@ -1808,6 +2008,7 @@ export async function runChatTurn(
     const latencyMs = Math.max(0, Date.now() - startTimeMs);
     const messageId = await withTimeout(
       saveChatMessage(pool, userId, 'assistant', accumulatedText, {
+        model: modelUsed,
         toolCalls: toolCallsTrace,
         inputTokens,
         outputTokens,
@@ -1823,6 +2024,7 @@ export async function runChatTurn(
       event: 'done',
       data: {
         message_id: messageId,
+        model: modelUsed,
         input_tokens: inputTokens,
         output_tokens: outputTokens,
         total_tokens: totalTokens,
@@ -1832,6 +2034,12 @@ export async function runChatTurn(
   } catch (error) {
     const info = extractErrorInfo(error, currentStage);
     console.error(`Chat turn failed [${info.stage}]:`, info.name, info.status, info.message);
+    const friendlyMessage =
+      info.stage === 'model' && isFallbackEligibleError(error)
+        ? 'Genie is temporarily unavailable right now (all models hit errors or timed out). Please try again in a moment.'
+        : info.code === 'RATE_LIMITED'
+          ? 'Genie is temporarily busy due to rate limits. Please try again in a moment.'
+          : info.message;
     emit({
       event: 'error',
       data: {
@@ -1839,10 +2047,7 @@ export async function runChatTurn(
         stage: info.stage,
         name: info.name,
         status: info.status,
-        message:
-          info.code === 'RATE_LIMITED'
-            ? 'Genie is temporarily busy due to rate limits. Please try again in a moment.'
-            : info.message,
+        message: friendlyMessage,
       },
     });
   }

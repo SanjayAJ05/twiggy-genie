@@ -199,6 +199,7 @@ export interface StoredChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  model?: string;
   tool_calls: ChatToolTraceEntry[];
   input_tokens: number;
   output_tokens: number;
@@ -236,6 +237,7 @@ export type ChatStreamEvent =
       event: 'done';
       data: {
         message_id: string;
+        model?: string;
         input_tokens: number;
         output_tokens: number;
         total_tokens: number;

@@ -5,9 +5,13 @@ import {
   buildSystemPrompt,
   confirmPendingOrder,
   consumeInteractionStream,
+  diagnoseGeminiModel,
   extractErrorInfo,
   getChatHistory,
+  getFallbackModelNames,
+  getModelChain,
   isAffirmativeConfirmation,
+  isFallbackEligibleError,
   MAX_TOOL_STEPS,
   runChatTurn,
   sanitizeErrorMessage,
@@ -95,6 +99,7 @@ interface FakeChatMessage {
   user_id: string;
   role: 'user' | 'assistant';
   content: string;
+  model: string;
   tool_calls: unknown;
   input_tokens: number;
   output_tokens: number;
@@ -423,14 +428,15 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
 
     // Chat messages
     if (sql.startsWith('INSERT INTO chat_messages')) {
-      const [id, userId, role, content, toolCallsJson, inputTokens, outputTokens, totalTokens, latencyMs, createdAt] =
-        params as [string, string, 'user' | 'assistant', string, string, number, number, number, number, Date];
+      const [id, userId, role, content, model, toolCallsJson, inputTokens, outputTokens, totalTokens, latencyMs, createdAt] =
+        params as [string, string, 'user' | 'assistant', string, string, string, number, number, number, number, Date];
       target.seqCounter += 1;
       target.chatMessages.push({
         id,
         user_id: userId,
         role,
         content,
+        model,
         tool_calls: JSON.parse(toolCallsJson),
         input_tokens: inputTokens,
         output_tokens: outputTokens,
@@ -1218,5 +1224,311 @@ describe('Genie chat agent', () => {
     assert.match(prompt, /max_eta_minutes/);
     assert.match(prompt, /min_spice/);
     assert.match(prompt, /plain text only without markdown/i);
+  });
+
+  it('builds deduplicated model chain from GEMINI_MODEL and GEMINI_FALLBACK_MODELS', () => {
+    const prevModel = process.env.GEMINI_MODEL;
+    const prevFallbacks = process.env.GEMINI_FALLBACK_MODELS;
+    try {
+      delete process.env.GEMINI_MODEL;
+      delete process.env.GEMINI_FALLBACK_MODELS;
+      assert.deepEqual(getFallbackModelNames(), ['gemini-3.8-flash']);
+      assert.deepEqual(getModelChain(), ['gemini-helium', 'gemini-3.8-flash']);
+
+      process.env.GEMINI_MODEL = 'primary-m';
+      process.env.GEMINI_FALLBACK_MODELS = 'fb-1, primary-m, fb-2, fb-1, ';
+      assert.deepEqual(getModelChain(), ['primary-m', 'fb-1', 'fb-2']);
+
+      process.env.GEMINI_FALLBACK_MODELS = '   ';
+      assert.deepEqual(getFallbackModelNames(), ['gemini-3.8-flash']);
+    } finally {
+      if (prevModel === undefined) delete process.env.GEMINI_MODEL;
+      else process.env.GEMINI_MODEL = prevModel;
+      if (prevFallbacks === undefined) delete process.env.GEMINI_FALLBACK_MODELS;
+      else process.env.GEMINI_FALLBACK_MODELS = prevFallbacks;
+    }
+  });
+
+  it('classifies only 429, 503, 5xx, and timeouts as fallback-eligible', () => {
+    const makeErr = (status: number) =>
+      Object.assign(new Error(`HTTP ${status}`), { status });
+    assert.equal(isFallbackEligibleError(makeErr(429)), true);
+    assert.equal(isFallbackEligibleError(makeErr(503)), true);
+    assert.equal(isFallbackEligibleError(makeErr(500)), true);
+    assert.equal(isFallbackEligibleError(makeErr(502)), true);
+    const timeoutErr = new Error('timed out');
+    timeoutErr.name = 'TimeoutError';
+    assert.equal(isFallbackEligibleError(timeoutErr), true);
+    assert.equal(isFallbackEligibleError(makeErr(400)), false);
+    assert.equal(isFallbackEligibleError(makeErr(403)), false);
+  });
+
+  it('falls back to the next model on 429, 503, 500, and timeout and records the model used', async () => {
+    const scenarios: Array<{ label: string; fail: (req: ModelTurnRequest) => Promise<ModelTurnResult> }> = [
+      {
+        label: '429',
+        fail: async () => {
+          throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+        },
+      },
+      {
+        label: '503',
+        fail: async () => {
+          throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+        },
+      },
+      {
+        label: '500',
+        fail: async () => {
+          throw Object.assign(new Error('500 INTERNAL'), { status: 500 });
+        },
+      },
+      {
+        label: 'timeout',
+        fail: (req) =>
+          new Promise((_resolve, reject) => {
+            req.signal?.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }),
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const { pool } = createFakeDb();
+      const events: ChatStreamEvent[] = [];
+      let fallbackCalls = 0;
+
+      const primary: ChatModelAdapter = {
+        modelName: `primary-${scenario.label}`,
+        runTurn: scenario.fail,
+      };
+      const fallback: ChatModelAdapter = {
+        modelName: 'gemini-3.8-flash',
+        async runTurn(req) {
+          fallbackCalls += 1;
+          req.onTextDelta(`Recovered via fallback for ${scenario.label}`);
+          return {
+            text: `Recovered via fallback for ${scenario.label}`,
+            steps: [],
+            functionCalls: [],
+            usage: { inputTokens: 4, outputTokens: 6, totalTokens: 10 },
+          };
+        },
+      };
+
+      await runChatTurn(pool, 'u1', `hi ${scenario.label}`, (e) => events.push(e), {
+        model: primary,
+        fallbackModels: [fallback],
+        geminiTimeoutMs: 40,
+      });
+
+      assert.equal(fallbackCalls, 1, `expected fallback for ${scenario.label}`);
+      assert.ok(
+        events.some(
+          (e) => e.event === 'status' && e.data.label.includes('Retrying with gemini-3.8-flash'),
+        ),
+        `expected retry status for ${scenario.label}`,
+      );
+      const doneEvt = events.find((e) => e.event === 'done');
+      assert.ok(doneEvt && doneEvt.event === 'done', `expected done event for ${scenario.label}`);
+      assert.equal(doneEvt.data.model, 'gemini-3.8-flash');
+
+      const history = await getChatHistory(pool, 'u1');
+      const lastAssistant = history.messages.filter((m) => m.role === 'assistant').at(-1)!;
+      assert.equal(lastAssistant.model, 'gemini-3.8-flash');
+    }
+  });
+
+  it('does not fall back on 400 errors or after text has already streamed', async () => {
+    // Non-fallback 400 error
+    {
+      const { pool } = createFakeDb();
+      const events: ChatStreamEvent[] = [];
+      let fallbackCalls = 0;
+      const primary: ChatModelAdapter = {
+        modelName: 'primary-400',
+        async runTurn() {
+          throw Object.assign(new Error('400 Bad Request'), { status: 400 });
+        },
+      };
+      const fallback: ChatModelAdapter = {
+        modelName: 'fallback-unused',
+        async runTurn() {
+          fallbackCalls += 1;
+          return {
+            text: 'should not run',
+            steps: [],
+            functionCalls: [],
+            usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          };
+        },
+      };
+
+      await runChatTurn(pool, 'u1', 'bad request', (e) => events.push(e), {
+        model: primary,
+        fallbackModels: [fallback],
+      });
+      assert.equal(fallbackCalls, 0);
+      assert.ok(events.some((e) => e.event === 'error' && e.data.status === 400));
+    }
+
+    // 503 after streaming started
+    {
+      const { pool } = createFakeDb();
+      const events: ChatStreamEvent[] = [];
+      let fallbackCalls = 0;
+      const primary: ChatModelAdapter = {
+        modelName: 'primary-mid-stream',
+        async runTurn(req) {
+          req.onTextDelta('Partial answer ');
+          throw Object.assign(new Error('503 stream dropped'), { status: 503 });
+        },
+      };
+      const fallback: ChatModelAdapter = {
+        modelName: 'fallback-unused',
+        async runTurn() {
+          fallbackCalls += 1;
+          return {
+            text: 'should not run',
+            steps: [],
+            functionCalls: [],
+            usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          };
+        },
+      };
+
+      await runChatTurn(pool, 'u1', 'stream test', (e) => events.push(e), {
+        model: primary,
+        fallbackModels: [fallback],
+      });
+      assert.equal(fallbackCalls, 0);
+      assert.ok(events.some((e) => e.event === 'text' && e.data.delta === 'Partial answer '));
+      assert.ok(events.some((e) => e.event === 'error'));
+    }
+  });
+
+  it('never switches models mid-turn after a model emits tool steps', async () => {
+    const { pool } = createFakeDb();
+    const events: ChatStreamEvent[] = [];
+    let primaryCalls = 0;
+    let fallbackCalls = 0;
+
+    const primary: ChatModelAdapter = {
+      modelName: 'primary-locked',
+      async runTurn() {
+        primaryCalls += 1;
+        if (primaryCalls === 1) {
+          return {
+            text: '',
+            steps: [{ type: 'function_call', id: 'vc1', name: 'view_cart', arguments: {}, signature: 'sig_1' }],
+            functionCalls: [{ id: 'vc1', name: 'view_cart', arguments: {} }],
+            usage: { inputTokens: 3, outputTokens: 3, totalTokens: 6 },
+          };
+        }
+        throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+      },
+    };
+    const fallback: ChatModelAdapter = {
+      modelName: 'fallback-must-not-run',
+      async runTurn() {
+        fallbackCalls += 1;
+        return {
+          text: 'wrong model',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+        };
+      },
+    };
+
+    await runChatTurn(pool, 'u1', 'check my cart', (e) => events.push(e), {
+      model: primary,
+      fallbackModels: [fallback],
+    });
+
+    assert.equal(primaryCalls, 2);
+    assert.equal(fallbackCalls, 0);
+    const errorEvt = events.find((e) => e.event === 'error');
+    assert.ok(errorEvt && errorEvt.event === 'error');
+    assert.equal(errorEvt.data.stage, 'model');
+    assert.match(errorEvt.data.message, /temporarily unavailable/i);
+  });
+
+  it('shows a friendly message when all models fail with 503', async () => {
+    const { pool } = createFakeDb();
+    const events: ChatStreamEvent[] = [];
+
+    const primary: ChatModelAdapter = {
+      modelName: 'primary-down',
+      async runTurn() {
+        throw Object.assign(new Error('503 key=supersecret123'), { status: 503 });
+      },
+    };
+    const fallback: ChatModelAdapter = {
+      modelName: 'fallback-down',
+      async runTurn() {
+        throw Object.assign(new Error('503 postgres://user:pass@host/db'), { status: 503 });
+      },
+    };
+
+    await runChatTurn(pool, 'u1', 'hello', (e) => events.push(e), {
+      model: primary,
+      fallbackModels: [fallback],
+    });
+
+    const errorEvt = events.find((e) => e.event === 'error');
+    assert.ok(errorEvt && errorEvt.event === 'error');
+    assert.match(errorEvt.data.message, /temporarily unavailable/i);
+    assert.doesNotMatch(errorEvt.data.message, /supersecret123|pass@host/);
+  });
+
+  it('includes fallback probe results in diagnoseGeminiModel', async () => {
+    const prevModel = process.env.GEMINI_MODEL;
+    const prevFallbacks = process.env.GEMINI_FALLBACK_MODELS;
+    try {
+      process.env.GEMINI_MODEL = 'gemini-helium';
+      process.env.GEMINI_FALLBACK_MODELS = 'gemini-3.8-flash';
+
+      const summary = await diagnoseGeminiModel({
+        probe: async (model) => {
+          if (model === 'gemini-helium') {
+            return {
+              ok: false,
+              model,
+              thinking_level: 'low',
+              latency_ms: 120,
+              error: {
+                name: 'Error',
+                status: 503,
+                code: 'CHAT_ERROR',
+                message: '503 unavailable',
+              },
+            };
+          }
+          return {
+            ok: true,
+            model,
+            thinking_level: 'low',
+            latency_ms: 85,
+            text: 'OK',
+          };
+        },
+      });
+
+      assert.equal(summary.ok, true);
+      assert.equal(summary.primary.model, 'gemini-helium');
+      assert.equal(summary.primary.ok, false);
+      assert.equal(summary.fallbacks.length, 1);
+      assert.equal(summary.fallbacks[0]!.model, 'gemini-3.8-flash');
+      assert.equal(summary.fallbacks[0]!.ok, true);
+    } finally {
+      if (prevModel === undefined) delete process.env.GEMINI_MODEL;
+      else process.env.GEMINI_MODEL = prevModel;
+      if (prevFallbacks === undefined) delete process.env.GEMINI_FALLBACK_MODELS;
+      else process.env.GEMINI_FALLBACK_MODELS = prevFallbacks;
+    }
   });
 });

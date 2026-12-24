@@ -107,7 +107,7 @@ function isSameOriginIfPresent(req: Request): boolean {
   return originHost === expectedHostRaw.trim().toLowerCase();
 }
 
-function requireSameOrigin(req: Request, res: Response, next: NextFunction): void {
+export function requireSameOrigin(req: Request, res: Response, next: NextFunction): void {
   if (!isSameOriginIfPresent(req)) {
     res.status(403).json({ error: 'Cross-origin request forbidden' });
     return;

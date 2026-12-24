@@ -122,6 +122,51 @@ const SCHEMA_SQL = `
 
   CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id
     ON api_tokens (user_id);
+
+  CREATE TABLE IF NOT EXISTS cart_items (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    restaurant_id TEXT NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+    dish_id TEXT NOT NULL REFERENCES dishes(id) ON DELETE CASCADE,
+    quantity INTEGER NOT NULL CHECK (quantity > 0 AND quantity <= 50),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, dish_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_cart_items_user_id
+    ON cart_items (user_id);
+
+  CREATE TABLE IF NOT EXISTS order_confirmations (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    restaurant_id TEXT NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+    cart_snapshot JSONB NOT NULL,
+    cart_hash TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    requires_extra_confirmation BOOLEAN NOT NULL,
+    extra_confirmation_reasons TEXT[] NOT NULL DEFAULT '{}',
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_order_confirmations_user_id
+    ON order_confirmations (user_id);
+
+  CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    restaurant_id TEXT NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+    restaurant_name TEXT NOT NULL,
+    confirmation_id TEXT NOT NULL UNIQUE REFERENCES order_confirmations(id),
+    items JSONB NOT NULL,
+    total INTEGER NOT NULL,
+    eta_minutes INTEGER NOT NULL,
+    placed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    cancelled_at TIMESTAMPTZ
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_orders_user_placed_at
+    ON orders (user_id, placed_at DESC);
 `;
 
 async function loadSeedData(): Promise<{

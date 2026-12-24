@@ -3,11 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { z } from 'zod';
 import { registerAuthRoutes, requireApiToken } from './server/authRoutes.ts';
 import { closeDbPool, getDbPool } from './server/db.ts';
+import { createMcpServer } from './server/mcp.ts';
+import { registerOrderRoutes } from './server/orderRoutes.ts';
 import { registerSearchRoutes } from './server/routes.ts';
 import { ensureSchemaAndSeed } from './server/seed.ts';
 
@@ -15,48 +15,6 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
-
-const pingInputSchema = {
-  message: z.string().optional().describe('Optional message to echo back.'),
-};
-
-const pingOutputSchema = {
-  ok: z.boolean(),
-  reply: z.string(),
-  user_id: z.string(),
-  timestamp: z.string(),
-};
-
-function createMcpServer(userId: string): McpServer {
-  const server = new McpServer({
-    name: 'twiggy-genie',
-    version: '1.0.0',
-  });
-
-  server.registerTool(
-    'ping',
-    {
-      title: 'Ping',
-      description: 'Check connectivity to the Twiggy Genie MCP server.',
-      inputSchema: pingInputSchema,
-      outputSchema: pingOutputSchema,
-    },
-    async ({ message }) => {
-      const output = {
-        ok: true,
-        reply: message ? `pong: ${message}` : 'pong',
-        user_id: userId,
-        timestamp: new Date().toISOString(),
-      };
-      return {
-        content: [{ type: 'text', text: JSON.stringify(output) }],
-        structuredContent: output,
-      };
-    },
-  );
-
-  return server;
-}
 
 function sendMethodNotAllowed(_req: Request, res: Response): void {
   res.status(405).json({
@@ -95,6 +53,7 @@ async function startServer(): Promise<void> {
 
   registerAuthRoutes(app);
   registerSearchRoutes(app);
+  registerOrderRoutes(app);
 
   app.use('/mcp', requireApiToken);
 
@@ -102,8 +61,20 @@ async function startServer(): Promise<void> {
     '/mcp',
     express.json({ limit: '1mb' }),
     async (req: Request, res: Response) => {
+      const pool = getDbPool();
+      if (!pool) {
+        res.status(503).json({
+          jsonrpc: '2.0',
+          error: {
+            code: -32603,
+            message: 'Database not configured',
+          },
+          id: null,
+        });
+        return;
+      }
       const userId = String(res.locals.userId ?? '');
-      const server = createMcpServer(userId);
+      const server = createMcpServer(userId, pool);
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,

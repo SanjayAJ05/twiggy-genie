@@ -167,6 +167,33 @@ const SCHEMA_SQL = `
 
   CREATE INDEX IF NOT EXISTS idx_orders_user_placed_at
     ON orders (user_id, placed_at DESC);
+
+  CREATE TABLE IF NOT EXISTS chat_messages (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
+    tool_calls JSONB NOT NULL DEFAULT '[]',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_chat_messages_user_created_at
+    ON chat_messages (user_id, created_at ASC);
+
+  CREATE TABLE IF NOT EXISTS chat_pending_confirmations (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    confirmation_id TEXT NOT NULL REFERENCES order_confirmations(id) ON DELETE CASCADE,
+    preview_payload JSONB NOT NULL,
+    requires_extra_confirmation BOOLEAN NOT NULL DEFAULT FALSE,
+    extra_confirmation_reasons TEXT[] NOT NULL DEFAULT '{}',
+    awaiting_high_value_confirm BOOLEAN NOT NULL DEFAULT FALSE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
 `;
 
 async function loadSeedData(): Promise<{

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { registerAuthRoutes, requireApiToken } from './server/authRoutes.ts';
+import { registerChatRoutes } from './server/chatRoutes.ts';
 import { closeDbPool, getDbPool } from './server/db.ts';
 import { createMcpServer } from './server/mcp.ts';
 import { registerOrderRoutes } from './server/orderRoutes.ts';
@@ -54,6 +55,7 @@ async function startServer(): Promise<void> {
   registerAuthRoutes(app);
   registerSearchRoutes(app);
   registerOrderRoutes(app);
+  registerChatRoutes(app);
 
   app.use('/mcp', requireApiToken);
 

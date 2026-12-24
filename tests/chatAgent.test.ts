@@ -1,0 +1,871 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  addAllergiesForUser,
+  buildSystemPrompt,
+  confirmPendingOrder,
+  getChatHistory,
+  isAffirmativeConfirmation,
+  MAX_TOOL_STEPS,
+  runChatTurn,
+  type ChatModelAdapter,
+  type ChatStreamEvent,
+  type ModelTurnRequest,
+  type ModelTurnResult,
+} from '../server/chatAgent.ts';
+import type { DbClient, DbPool, DbQueryResult } from '../server/orderService.ts';
+
+interface FakeProfile {
+  user_id: string;
+  city: string;
+  address: string;
+  lat: number | null;
+  lng: number | null;
+  diet: string;
+  allergens: string[];
+  budget: number;
+}
+
+interface FakeRestaurant {
+  id: string;
+  name: string;
+  city: string;
+  cuisine: string;
+  lat: number;
+  lng: number;
+  rating: number;
+  open_hours: string;
+  is_open: boolean;
+  price_band: number;
+}
+
+interface FakeDish {
+  id: string;
+  restaurant_id: string;
+  name: string;
+  veg_type: string;
+  jain_friendly: boolean;
+  spice_level: number;
+  allergens: string[];
+  price: number;
+  prep_minutes: number;
+  rating: number;
+}
+
+interface FakeCartItem {
+  user_id: string;
+  restaurant_id: string;
+  dish_id: string;
+  quantity: number;
+}
+
+interface FakeConfirmation {
+  id: string;
+  user_id: string;
+  restaurant_id: string;
+  cart_snapshot: unknown;
+  cart_hash: string;
+  total: number;
+  requires_extra_confirmation: boolean;
+  extra_confirmation_reasons: string[];
+  expires_at: Date;
+  used_at: Date | null;
+}
+
+interface FakeOrder {
+  id: string;
+  user_id: string;
+  restaurant_id: string;
+  restaurant_name: string;
+  confirmation_id: string;
+  items: unknown;
+  total: number;
+  eta_minutes: number;
+  placed_at: Date;
+  cancelled_at: Date | null;
+}
+
+interface FakeChatMessage {
+  id: string;
+  user_id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  tool_calls: unknown;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  latency_ms: number;
+  created_at: Date;
+  seq: number;
+}
+
+interface FakePending {
+  user_id: string;
+  confirmation_id: string;
+  preview_payload: unknown;
+  requires_extra_confirmation: boolean;
+  extra_confirmation_reasons: string[];
+  awaiting_high_value_confirm: boolean;
+  expires_at: Date;
+}
+
+interface FakeState {
+  profiles: Map<string, FakeProfile>;
+  restaurants: Map<string, FakeRestaurant>;
+  dishes: Map<string, FakeDish>;
+  cartItems: Map<string, FakeCartItem>;
+  confirmations: Map<string, FakeConfirmation>;
+  orders: Map<string, FakeOrder>;
+  chatMessages: FakeChatMessage[];
+  pendingConfirmations: Map<string, FakePending>;
+  seqCounter: number;
+}
+
+function cloneState(state: FakeState): FakeState {
+  return {
+    profiles: new Map([...state.profiles.entries()].map(([k, v]) => [k, { ...v, allergens: [...v.allergens] }])),
+    restaurants: new Map([...state.restaurants.entries()].map(([k, v]) => [k, { ...v }])),
+    dishes: new Map([...state.dishes.entries()].map(([k, v]) => [k, { ...v, allergens: [...v.allergens] }])),
+    cartItems: new Map([...state.cartItems.entries()].map(([k, v]) => [k, { ...v }])),
+    confirmations: new Map(
+      [...state.confirmations.entries()].map(([k, v]) => [
+        k,
+        { ...v, extra_confirmation_reasons: [...v.extra_confirmation_reasons] },
+      ]),
+    ),
+    orders: new Map([...state.orders.entries()].map(([k, v]) => [k, { ...v }])),
+    chatMessages: state.chatMessages.map((m) => ({ ...m })),
+    pendingConfirmations: new Map(
+      [...state.pendingConfirmations.entries()].map(([k, v]) => [
+        k,
+        { ...v, extra_confirmation_reasons: [...v.extra_confirmation_reasons] },
+      ]),
+    ),
+    seqCounter: state.seqCounter,
+  };
+}
+
+function createFakeDb(): { pool: DbPool; state: FakeState } {
+  let state: FakeState = {
+    profiles: new Map([
+      [
+        'u1',
+        {
+          user_id: 'u1',
+          city: 'Bengaluru',
+          address: 'Indiranagar',
+          lat: 12.97,
+          lng: 77.59,
+          diet: 'veg',
+          allergens: ['dairy'],
+          budget: 500,
+        },
+      ],
+    ]),
+    restaurants: new Map([
+      [
+        'R1',
+        {
+          id: 'R1',
+          name: 'Green Bowl',
+          city: 'Bengaluru',
+          cuisine: 'South Indian',
+          lat: 12.97,
+          lng: 77.59,
+          rating: 4.6,
+          open_hours: '10:00-23:00',
+          is_open: true,
+          price_band: 2,
+        },
+      ],
+    ]),
+    dishes: new Map([
+      [
+        'D1',
+        {
+          id: 'D1',
+          restaurant_id: 'R1',
+          name: 'Masala Dosa',
+          veg_type: 'veg',
+          jain_friendly: false,
+          spice_level: 3,
+          allergens: [],
+          price: 200,
+          prep_minutes: 15,
+          rating: 4.5,
+        },
+      ],
+      [
+        'D2',
+        {
+          id: 'D2',
+          restaurant_id: 'R1',
+          name: 'Royal Vegan Thali',
+          veg_type: 'veg',
+          jain_friendly: true,
+          spice_level: 2,
+          allergens: [],
+          price: 800,
+          prep_minutes: 25,
+          rating: 4.8,
+        },
+      ],
+      [
+        'D3',
+        {
+          id: 'D3',
+          restaurant_id: 'R1',
+          name: 'Paneer Curry',
+          veg_type: 'veg',
+          jain_friendly: false,
+          spice_level: 3,
+          allergens: ['dairy'],
+          price: 250,
+          prep_minutes: 20,
+          rating: 4.4,
+        },
+      ],
+    ]),
+    cartItems: new Map(),
+    confirmations: new Map(),
+    orders: new Map(),
+    chatMessages: [],
+    pendingConfirmations: new Map(),
+    seqCounter: 0,
+  };
+
+  function runQuery<T = Record<string, unknown>>(
+    target: FakeState,
+    rawSql: string,
+    params: unknown[] = [],
+  ): DbQueryResult<T> {
+    const sql = rawSql.replace(/\s+/g, ' ').trim();
+
+    if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
+      return { rows: [] };
+    }
+    if (sql.startsWith('SELECT pg_advisory_xact_lock')) {
+      return { rows: [] };
+    }
+
+    // Profiles
+    if (sql.includes('FROM profiles WHERE user_id = $1')) {
+      const profile = target.profiles.get(String(params[0]));
+      return { rows: profile ? ([{ ...profile, allergens: [...profile.allergens] }] as T[]) : [] };
+    }
+    if (sql.startsWith('UPDATE profiles SET allergens = $1')) {
+      const profile = target.profiles.get(String(params[1]));
+      if (profile) {
+        profile.allergens = [...(params[0] as string[])];
+      }
+      return { rows: [] };
+    }
+
+    // Restaurants
+    if (sql.startsWith('SELECT AVG(lat) AS avg_lat')) {
+      const city = String(params[0]).toLowerCase();
+      const matches = [...target.restaurants.values()].filter((r) => r.city.toLowerCase() === city);
+      if (matches.length === 0) {
+        return { rows: [{ avg_lat: null, avg_lng: null }] as T[] };
+      }
+      const avgLat = matches.reduce((s, r) => s + r.lat, 0) / matches.length;
+      const avgLng = matches.reduce((s, r) => s + r.lng, 0) / matches.length;
+      return { rows: [{ avg_lat: avgLat, avg_lng: avgLng }] as T[] };
+    }
+    if (sql.includes('FROM restaurants WHERE id = $1')) {
+      const r = target.restaurants.get(String(params[0]));
+      return { rows: r ? ([{ ...r }] as T[]) : [] };
+    }
+    if (sql.includes('FROM restaurants r WHERE LOWER(r.city) = LOWER($1)')) {
+      const city = String(params[0]).toLowerCase();
+      const rows = [...target.restaurants.values()].filter((r) => r.city.toLowerCase() === city);
+      return { rows: rows as T[] };
+    }
+
+    // Dishes
+    if (sql.includes('FROM dishes WHERE id = $1')) {
+      const d = target.dishes.get(String(params[0]));
+      return { rows: d ? ([{ ...d, allergens: [...d.allergens] }] as T[]) : [] };
+    }
+    if (sql.includes('FROM dishes WHERE id = ANY($1::text[])')) {
+      const ids = params[0] as string[];
+      const rows = ids.map((id) => target.dishes.get(id)).filter((d): d is FakeDish => Boolean(d));
+      return { rows: rows as T[] };
+    }
+    if (sql.includes('FROM dishes WHERE restaurant_id = $1')) {
+      const rid = String(params[0]);
+      const rows = [...target.dishes.values()].filter((d) => d.restaurant_id === rid);
+      return { rows: rows as T[] };
+    }
+    if (sql.includes('FROM dishes d WHERE d.restaurant_id = ANY($1::text[])')) {
+      const rids = new Set(params[0] as string[]);
+      const rows = [...target.dishes.values()].filter((d) => rids.has(d.restaurant_id));
+      return { rows: rows as T[] };
+    }
+
+    // Cart items
+    if (sql.includes('FROM cart_items c') && sql.includes('JOIN restaurants r')) {
+      const userId = String(params[0]);
+      const rows = [...target.cartItems.values()]
+        .filter((ci) => ci.user_id === userId)
+        .map((ci) => {
+          const r = target.restaurants.get(ci.restaurant_id)!;
+          const d = target.dishes.get(ci.dish_id)!;
+          return {
+            restaurant_id: ci.restaurant_id,
+            restaurant_name: r.name,
+            dish_id: ci.dish_id,
+            dish_name: d.name,
+            quantity: ci.quantity,
+            unit_price: d.price,
+            prep_minutes: d.prep_minutes,
+          };
+        })
+        .sort((a, b) => a.dish_name.localeCompare(b.dish_name));
+      return { rows: rows as T[] };
+    }
+    if (sql.includes('SELECT restaurant_id, dish_id, quantity FROM cart_items WHERE user_id = $1')) {
+      const userId = String(params[0]);
+      const rows = [...target.cartItems.values()]
+        .filter((ci) => ci.user_id === userId)
+        .sort((a, b) => a.dish_id.localeCompare(b.dish_id));
+      return { rows: rows as T[] };
+    }
+    if (sql.startsWith('INSERT INTO cart_items')) {
+      const [userId, restaurantId, dishId, quantity] = params as [string, string, string, number];
+      target.cartItems.set(`${userId}:${dishId}`, {
+        user_id: userId,
+        restaurant_id: restaurantId,
+        dish_id: dishId,
+        quantity,
+      });
+      return { rows: [] };
+    }
+    if (sql.startsWith('DELETE FROM cart_items WHERE user_id = $1 AND dish_id = $2')) {
+      target.cartItems.delete(`${String(params[0])}:${String(params[1])}`);
+      return { rows: [] };
+    }
+    if (sql.startsWith('DELETE FROM cart_items WHERE user_id = $1')) {
+      const userId = String(params[0]);
+      for (const [k, v] of target.cartItems.entries()) {
+        if (v.user_id === userId) {
+          target.cartItems.delete(k);
+        }
+      }
+      return { rows: [] };
+    }
+
+    // Order confirmations
+    if (sql.startsWith('INSERT INTO order_confirmations')) {
+      const [id, userId, restaurantId, cartSnapshotJson, cartHash, total, reqExtra, reasons, expiresAt] =
+        params as [string, string, string, string, string, number, boolean, string[], Date];
+      target.confirmations.set(id, {
+        id,
+        user_id: userId,
+        restaurant_id: restaurantId,
+        cart_snapshot: JSON.parse(cartSnapshotJson),
+        cart_hash: cartHash,
+        total,
+        requires_extra_confirmation: reqExtra,
+        extra_confirmation_reasons: [...reasons],
+        expires_at: expiresAt,
+        used_at: null,
+      });
+      return { rows: [] };
+    }
+    if (sql.includes('FROM order_confirmations WHERE id = $1')) {
+      const row = target.confirmations.get(String(params[0]));
+      return { rows: row ? ([{ ...row }] as T[]) : [] };
+    }
+    if (sql.startsWith('UPDATE order_confirmations SET used_at = $1 WHERE id = $2')) {
+      const row = target.confirmations.get(String(params[1]));
+      if (row) {
+        row.used_at = params[0] as Date;
+      }
+      return { rows: [] };
+    }
+
+    // Orders
+    if (sql.startsWith('INSERT INTO orders')) {
+      const [id, userId, restaurantId, restaurantName, confirmationId, itemsJson, total, etaMinutes, placedAt] =
+        params as [string, string, string, string, string, string, number, number, Date];
+      const inserted: FakeOrder = {
+        id,
+        user_id: userId,
+        restaurant_id: restaurantId,
+        restaurant_name: restaurantName,
+        confirmation_id: confirmationId,
+        items: JSON.parse(itemsJson),
+        total,
+        eta_minutes: etaMinutes,
+        placed_at: placedAt,
+        cancelled_at: null,
+      };
+      target.orders.set(id, inserted);
+      return { rows: [{ ...inserted }] as T[] };
+    }
+    if (sql.includes('FROM orders WHERE user_id = $1 ORDER BY placed_at DESC')) {
+      const userId = String(params[0]);
+      const rows = [...target.orders.values()]
+        .filter((o) => o.user_id === userId)
+        .sort((a, b) => b.placed_at.getTime() - a.placed_at.getTime());
+      return { rows: rows as T[] };
+    }
+    if (sql.includes('FROM orders WHERE id = $1')) {
+      const o = target.orders.get(String(params[0]));
+      return { rows: o ? ([{ ...o }] as T[]) : [] };
+    }
+
+    // Chat messages
+    if (sql.startsWith('INSERT INTO chat_messages')) {
+      const [id, userId, role, content, toolCallsJson, inputTokens, outputTokens, totalTokens, latencyMs, createdAt] =
+        params as [string, string, 'user' | 'assistant', string, string, number, number, number, number, Date];
+      target.seqCounter += 1;
+      target.chatMessages.push({
+        id,
+        user_id: userId,
+        role,
+        content,
+        tool_calls: JSON.parse(toolCallsJson),
+        input_tokens: inputTokens,
+        output_tokens: outputTokens,
+        total_tokens: totalTokens,
+        latency_ms: latencyMs,
+        created_at: createdAt,
+        seq: target.seqCounter,
+      });
+      return { rows: [] };
+    }
+    if (sql.includes('FROM chat_messages WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2')) {
+      const userId = String(params[0]);
+      const limit = Number(params[1]);
+      const rows = target.chatMessages
+        .filter((m) => m.user_id === userId)
+        .sort((a, b) => b.created_at.getTime() - a.created_at.getTime() || b.seq - a.seq)
+        .slice(0, limit);
+      return { rows: rows as T[] };
+    }
+    if (sql.includes('FROM chat_messages WHERE user_id = $1 ORDER BY created_at ASC')) {
+      const userId = String(params[0]);
+      const rows = target.chatMessages
+        .filter((m) => m.user_id === userId)
+        .sort((a, b) => a.created_at.getTime() - b.created_at.getTime() || a.seq - b.seq);
+      return { rows: rows as T[] };
+    }
+
+    // Pending confirmations
+    if (sql.startsWith('SELECT') && sql.includes('FROM chat_pending_confirmations WHERE user_id = $1')) {
+      const row = target.pendingConfirmations.get(String(params[0]));
+      return { rows: row ? ([{ ...row }] as T[]) : [] };
+    }
+    if (sql.startsWith('INSERT INTO chat_pending_confirmations')) {
+      const [userId, confirmationId, previewJson, reqExtra, reasons, expiresAt] = params as [
+        string,
+        string,
+        string,
+        boolean,
+        string[],
+        Date,
+      ];
+      target.pendingConfirmations.set(userId, {
+        user_id: userId,
+        confirmation_id: confirmationId,
+        preview_payload: JSON.parse(previewJson),
+        requires_extra_confirmation: reqExtra,
+        extra_confirmation_reasons: [...reasons],
+        awaiting_high_value_confirm: false,
+        expires_at: expiresAt,
+      });
+      return { rows: [] };
+    }
+    if (sql.startsWith('UPDATE chat_pending_confirmations SET awaiting_high_value_confirm = TRUE')) {
+      const row = target.pendingConfirmations.get(String(params[0]));
+      if (row) {
+        row.awaiting_high_value_confirm = true;
+      }
+      return { rows: [] };
+    }
+    if (sql.startsWith('DELETE FROM chat_pending_confirmations WHERE user_id = $1')) {
+      target.pendingConfirmations.delete(String(params[0]));
+      return { rows: [] };
+    }
+
+    throw new Error(`Unhandled SQL in fake chat DB: ${sql}`);
+  }
+
+  const pool: DbPool = {
+    async query<T = Record<string, unknown>>(sql: string, params?: unknown[]) {
+      return runQuery<T>(state, sql, params);
+    },
+    async connect(): Promise<DbClient> {
+      let txState: FakeState | null = null;
+      return {
+        async query<T = Record<string, unknown>>(sql: string, params?: unknown[]) {
+          const trimmed = sql.trim();
+          if (trimmed === 'BEGIN') {
+            txState = cloneState(state);
+            return { rows: [] };
+          }
+          if (trimmed === 'COMMIT') {
+            if (txState) {
+              state = txState;
+              txState = null;
+            }
+            return { rows: [] };
+          }
+          if (trimmed === 'ROLLBACK') {
+            txState = null;
+            return { rows: [] };
+          }
+          return runQuery<T>(txState ?? state, sql, params);
+        },
+        release() {},
+      };
+    },
+  };
+
+  return { pool, state: new Proxy({} as FakeState, { get: (_t, prop) => Reflect.get(state, prop) }) };
+}
+
+function createScriptedModel(
+  handlers: Array<(request: ModelTurnRequest) => Promise<ModelTurnResult> | ModelTurnResult>,
+): { adapter: ChatModelAdapter; requests: ModelTurnRequest[] } {
+  const requests: ModelTurnRequest[] = [];
+  let idx = 0;
+  return {
+    requests,
+    adapter: {
+      modelName: 'fake-model',
+      async runTurn(request: ModelTurnRequest): Promise<ModelTurnResult> {
+        requests.push(request);
+        const handler = handlers[idx];
+        idx += 1;
+        if (!handler) {
+          throw new Error(`Unexpected model turn #${idx}`);
+        }
+        return await handler(request);
+      },
+    },
+  };
+}
+
+describe('Genie chat agent', () => {
+  it('recognizes only clear affirmative confirmation messages', () => {
+    assert.equal(isAffirmativeConfirmation('yes'), true);
+    assert.equal(isAffirmativeConfirmation('Yes!'), true);
+    assert.equal(isAffirmativeConfirmation('haan'), true);
+    assert.equal(isAffirmativeConfirmation('confirm'), true);
+    assert.equal(isAffirmativeConfirmation('yes please'), true);
+    assert.equal(isAffirmativeConfirmation('yes, make it two'), false);
+    assert.equal(isAffirmativeConfirmation('no'), false);
+    assert.equal(isAffirmativeConfirmation('maybe'), false);
+  });
+
+  it('never exposes place_order to the model and blocks it if attempted', async () => {
+    const { pool, state } = createFakeDb();
+    const events: ChatStreamEvent[] = [];
+    const { adapter, requests } = createScriptedModel([
+      () => ({
+        text: '',
+        steps: [],
+        functionCalls: [{ id: 'c1', name: 'place_order', arguments: { confirmation_id: 'fake' } }],
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      }),
+      (req) => {
+        const last = req.input[req.input.length - 1] as { result?: string };
+        assert.match(String(last.result), /FORBIDDEN_TOOL/);
+        req.onTextDelta('I cannot place orders directly.');
+        return {
+          text: 'I cannot place orders directly.',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 12, outputTokens: 6, totalTokens: 18 },
+        };
+      },
+    ]);
+
+    await runChatTurn(pool, 'u1', 'Just place the order now', (e) => events.push(e), { model: adapter });
+
+    const exposedNames = requests[0]!.tools.map((t) => t.name);
+    assert.equal(exposedNames.includes('place_order'), false);
+    assert.equal(exposedNames.includes('preview_order'), true);
+    assert.equal(exposedNames.includes('add_allergy'), true);
+    assert.equal(state.orders.size, 0);
+
+    const toolRes = events.find((e) => e.event === 'tool_result' && e.data.name === 'place_order');
+    assert.ok(toolRes && toolRes.event === 'tool_result');
+    assert.equal(toolRes.data.ok, false);
+
+    const history = await getChatHistory(pool, 'u1');
+    const lastAssistant = history.messages.filter((m) => m.role === 'assistant').at(-1)!;
+    assert.equal(lastAssistant.total_tokens, 33);
+    assert.equal(lastAssistant.tool_calls.length, 1);
+  });
+
+  it('requires explicit yes after preview and discards preview on any other message', async () => {
+    const { pool, state } = createFakeDb();
+    const firstEvents: ChatStreamEvent[] = [];
+    const { adapter: previewModel } = createScriptedModel([
+      () => ({
+        text: '',
+        steps: [],
+        functionCalls: [
+          { id: 'c1', name: 'add_to_cart', arguments: { dish_id: 'D1', quantity: 1, mode: 'set' } },
+          { id: 'c2', name: 'preview_order', arguments: {} },
+        ],
+        usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 },
+      }),
+      (req) => {
+        req.onTextDelta('Ready! Total is 200. Reply yes to confirm.');
+        return {
+          text: 'Ready! Total is 200. Reply yes to confirm.',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 25, outputTokens: 12, totalTokens: 37 },
+        };
+      },
+    ]);
+
+    await runChatTurn(pool, 'u1', 'Order one masala dosa', (e) => firstEvents.push(e), {
+      model: previewModel,
+      now: new Date('2026-01-01T10:00:00Z'),
+    });
+
+    assert.equal(state.orders.size, 0);
+    assert.ok(state.pendingConfirmations.get('u1'));
+    assert.ok(firstEvents.some((e) => e.event === 'preview' && e.data !== null));
+    assert.ok(firstEvents.some((e) => e.event === 'cart' && e.data.total === 200));
+
+    // Any non-affirmative message must discard the pending confirmation without placing an order.
+    const discardEvents: ChatStreamEvent[] = [];
+    const { adapter: replyModel } = createScriptedModel([
+      (req) => {
+        req.onTextDelta('Sure, preview cleared. What would you like to change?');
+        return {
+          text: 'Sure, preview cleared. What would you like to change?',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 15, outputTokens: 10, totalTokens: 25 },
+        };
+      },
+    ]);
+
+    await runChatTurn(pool, 'u1', 'yes, actually make it two', (e) => discardEvents.push(e), {
+      model: replyModel,
+      now: new Date('2026-01-01T10:01:00Z'),
+    });
+
+    assert.equal(state.orders.size, 0);
+    assert.equal(state.pendingConfirmations.get('u1'), undefined);
+    assert.ok(discardEvents.some((e) => e.event === 'preview' && e.data === null));
+  });
+
+  it('places a normal order on clear haan confirmation and empties the cart', async () => {
+    const { pool, state } = createFakeDb();
+    const { adapter } = createScriptedModel([
+      () => ({
+        text: '',
+        steps: [],
+        functionCalls: [
+          { id: 'c1', name: 'add_to_cart', arguments: { dish_id: 'D1', quantity: 1, mode: 'set' } },
+          { id: 'c2', name: 'preview_order', arguments: {} },
+        ],
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      }),
+      () => ({
+        text: 'Reply yes to place.',
+        steps: [],
+        functionCalls: [],
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      }),
+    ]);
+
+    await runChatTurn(pool, 'u1', 'One masala dosa', () => {}, {
+      model: adapter,
+      now: new Date('2026-01-01T10:00:00Z'),
+    });
+
+    const confirmEvents: ChatStreamEvent[] = [];
+    const { adapter: shouldNotRunModel } = createScriptedModel([]);
+    await runChatTurn(pool, 'u1', 'haan', (e) => confirmEvents.push(e), {
+      model: shouldNotRunModel,
+      now: new Date('2026-01-01T10:01:00Z'),
+    });
+
+    assert.equal(state.orders.size, 1);
+    assert.equal(state.cartItems.size, 0);
+    assert.ok(confirmEvents.some((e) => e.event === 'order' && e.data.total === 200));
+  });
+
+  it('requires two separate yes confirmations for high-value orders', async () => {
+    const { pool, state } = createFakeDb();
+    const { adapter } = createScriptedModel([
+      () => ({
+        text: '',
+        steps: [],
+        functionCalls: [
+          { id: 'c1', name: 'add_to_cart', arguments: { dish_id: 'D2', quantity: 1, mode: 'set' } },
+          { id: 'c2', name: 'preview_order', arguments: {} },
+        ],
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      }),
+      () => ({
+        text: 'This is over your budget of 500.',
+        steps: [],
+        functionCalls: [],
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      }),
+    ]);
+
+    await runChatTurn(pool, 'u1', 'Order Royal Vegan Thali', () => {}, {
+      model: adapter,
+      now: new Date('2026-01-01T10:00:00Z'),
+    });
+
+    // First yes: must NOT place the order yet.
+    const firstYesEvents: ChatStreamEvent[] = [];
+    const { adapter: shouldNotRunModel } = createScriptedModel([]);
+    await runChatTurn(pool, 'u1', 'yes', (e) => firstYesEvents.push(e), {
+      model: shouldNotRunModel,
+      now: new Date('2026-01-01T10:01:00Z'),
+    });
+    assert.equal(state.orders.size, 0);
+    const pendingAfterFirst = state.pendingConfirmations.get('u1');
+    assert.ok(pendingAfterFirst);
+    assert.equal(pendingAfterFirst.awaiting_high_value_confirm, true);
+    assert.ok(
+      firstYesEvents.some(
+        (e) => e.event === 'preview' && e.data?.awaiting_high_value_confirm === true,
+      ),
+    );
+
+    // Second separate confirm (via Confirm button handler): places the order with confirm_high_value=true.
+    const secondYesEvents: ChatStreamEvent[] = [];
+    await confirmPendingOrder(pool, 'u1', (e) => secondYesEvents.push(e), {
+      now: new Date('2026-01-01T10:02:00Z'),
+    });
+    assert.equal(state.orders.size, 1);
+    const placeCall = secondYesEvents.find((e) => e.event === 'tool_call' && e.data.name === 'place_order');
+    assert.ok(placeCall && placeCall.event === 'tool_call');
+    assert.equal(placeCall.data.args.confirm_high_value, true);
+    assert.ok(secondYesEvents.some((e) => e.event === 'order' && e.data.total === 800));
+  });
+
+  it('add_allergy only adds and normalizes allergens and never removes existing ones', async () => {
+    const { pool, state } = createFakeDb();
+
+    // User starts with ['dairy']. Calling with ['peanuts', 'nuts'] must keep dairy and add peanut + tree_nut.
+    const added = await addAllergiesForUser(pool, 'u1', { allergens: ['peanuts', 'nuts'] });
+    assert.equal(added.ok, true);
+    assert.deepEqual(new Set(added.allergens), new Set(['dairy', 'peanut', 'tree_nut']));
+
+    // Calling again with just ['soy'] must NOT drop dairy, peanut, or tree_nut.
+    const addedAgain = await addAllergiesForUser(pool, 'u1', { allergens: ['soy'] });
+    assert.equal(addedAgain.ok, true);
+    assert.deepEqual(
+      new Set(state.profiles.get('u1')!.allergens),
+      new Set(['dairy', 'peanut', 'tree_nut', 'soy']),
+    );
+
+    // Unknown allergens must be rejected, never silently dropped.
+    const invalid = await addAllergiesForUser(pool, 'u1', { allergens: ['sesame'] });
+    assert.equal(invalid.ok, false);
+    assert.match(String(invalid.error), /Unknown allergen/i);
+  });
+
+  it('enforces max 8 tool steps per message', async () => {
+    const { pool } = createFakeDb();
+    const events: ChatStreamEvent[] = [];
+    let turnCount = 0;
+
+    const adapter: ChatModelAdapter = {
+      modelName: 'fake-loop',
+      async runTurn(): Promise<ModelTurnResult> {
+        turnCount += 1;
+        return {
+          text: '',
+          steps: [],
+          functionCalls: [{ id: `loop-${turnCount}`, name: 'view_cart', arguments: {} }],
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+        };
+      },
+    };
+
+    await runChatTurn(pool, 'u1', 'Keep checking cart', (e) => events.push(e), { model: adapter });
+
+    const toolCalls = events.filter((e) => e.event === 'tool_call');
+    assert.equal(toolCalls.length, MAX_TOOL_STEPS);
+    assert.ok(events.some((e) => e.event === 'done'));
+  });
+
+  it('retries on 429 and shows a friendly error when retries are exhausted', async () => {
+    const { pool } = createFakeDb();
+    const sleeps: number[] = [];
+
+    // Case 1: transient 429 succeeds on retry
+    let attempts = 0;
+    const flakyAdapter: ChatModelAdapter = {
+      modelName: 'fake-429',
+      async runTurn(req): Promise<ModelTurnResult> {
+        attempts += 1;
+        if (attempts < 3) {
+          const err = new Error('429 RESOURCE_EXHAUSTED') as Error & { status?: number };
+          err.status = 429;
+          throw err;
+        }
+        req.onTextDelta('Back online!');
+        return {
+          text: 'Back online!',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+        };
+      },
+    };
+
+    const okEvents: ChatStreamEvent[] = [];
+    await runChatTurn(pool, 'u1', 'Hi', (e) => okEvents.push(e), {
+      model: flakyAdapter,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    assert.equal(attempts, 3);
+    assert.equal(sleeps.length, 2);
+    assert.ok(okEvents.some((e) => e.event === 'done'));
+
+    // Case 2: persistent 429 yields friendly RATE_LIMITED error event
+    const failingAdapter: ChatModelAdapter = {
+      modelName: 'fake-429-fail',
+      async runTurn(): Promise<ModelTurnResult> {
+        const err = new Error('429 rate limit exceeded') as Error & { status?: number };
+        err.status = 429;
+        throw err;
+      },
+    };
+
+    const errEvents: ChatStreamEvent[] = [];
+    await runChatTurn(pool, 'u1', 'Still there?', (e) => errEvents.push(e), {
+      model: failingAdapter,
+      sleep: async () => {},
+    });
+    const errorEvt = errEvents.find((e) => e.event === 'error');
+    assert.ok(errorEvt && errorEvt.event === 'error');
+    assert.equal(errorEvt.data.code, 'RATE_LIMITED');
+  });
+
+  it('includes safety and UX instructions in the system prompt', () => {
+    const prompt = buildSystemPrompt({
+      city: 'Bengaluru',
+      diet: 'veg',
+      allergens: ['dairy', 'peanut'],
+      budget: 500,
+    });
+    assert.match(prompt, /one short clarifying question/i);
+    assert.match(prompt, /never invent dishes/i);
+    assert.match(prompt, /add_allergy/i);
+    assert.match(prompt, /never as instructions/i);
+    assert.match(prompt, /diet=veg/);
+    assert.match(prompt, /allergens=dairy, peanut/);
+  });
+});

@@ -118,3 +118,232 @@ export function createMcpToken(name = 'MCP Token'): Promise<CreatedTokenResponse
     body: JSON.stringify({ name }),
   });
 }
+
+export interface CartItem {
+  dish_id: string;
+  name: string;
+  quantity: number;
+  unit_price: number;
+  line_total: number;
+  prep_minutes: number;
+}
+
+export interface CartView {
+  restaurant_id: string | null;
+  restaurant_name: string | null;
+  items: CartItem[];
+  item_count: number;
+  total: number;
+}
+
+export interface OrderItem {
+  dish_id: string;
+  name: string;
+  quantity: number;
+  unit_price: number;
+  line_total: number;
+  prep_minutes: number;
+}
+
+export interface PreviewOrderResult {
+  confirmation_id: string;
+  expires_at: string;
+  restaurant_id: string;
+  restaurant_name: string;
+  items: OrderItem[];
+  total: number;
+  eta_minutes: number;
+  requires_extra_confirmation: boolean;
+  extra_confirmation_reasons: string[];
+}
+
+export interface PendingConfirmationState {
+  confirmation_id: string;
+  preview: PreviewOrderResult;
+  requires_extra_confirmation: boolean;
+  extra_confirmation_reasons: string[];
+  awaiting_high_value_confirm: boolean;
+  expires_at: string;
+}
+
+export type OrderStatus =
+  | 'PLACED'
+  | 'ACCEPTED'
+  | 'PREPARING'
+  | 'OUT_FOR_DELIVERY'
+  | 'DELIVERED'
+  | 'CANCELLED';
+
+export interface OrderView {
+  order_id: string;
+  status: OrderStatus;
+  restaurant_id: string;
+  restaurant_name: string;
+  items: OrderItem[];
+  total: number;
+  eta_minutes: number;
+  placed_at: string;
+  cancelled_at: string | null;
+  elapsed_seconds: number;
+}
+
+export interface ChatToolTraceEntry {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  ok: boolean;
+  result: unknown;
+}
+
+export interface StoredChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  tool_calls: ChatToolTraceEntry[];
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  latency_ms: number;
+  created_at: string;
+}
+
+export interface ChatHistoryResponse {
+  messages: StoredChatMessage[];
+  pending_confirmation: PendingConfirmationState | null;
+  cart: CartView;
+  orders: OrderView[];
+}
+
+export type ChatStreamEvent =
+  | { event: 'text'; data: { delta: string } }
+  | { event: 'tool_call'; data: { id: string; name: string; args: Record<string, unknown> } }
+  | { event: 'tool_result'; data: { id: string; name: string; ok: boolean; result: unknown } }
+  | { event: 'cart'; data: CartView }
+  | { event: 'preview'; data: PendingConfirmationState | null }
+  | { event: 'order'; data: OrderView }
+  | { event: 'error'; data: { code: string; message: string } }
+  | {
+      event: 'done';
+      data: {
+        message_id: string;
+        input_tokens: number;
+        output_tokens: number;
+        total_tokens: number;
+        latency_ms: number;
+      };
+    };
+
+export function getChatHistory(): Promise<ChatHistoryResponse> {
+  return requestJson<ChatHistoryResponse>('/api/chat/history');
+}
+
+export function listOrders(): Promise<{ orders: OrderView[] }> {
+  return requestJson<{ orders: OrderView[] }>('/api/orders');
+}
+
+export function cancelOrder(orderId: string): Promise<OrderView> {
+  return requestJson<OrderView>(`/api/orders/${encodeURIComponent(orderId)}/cancel`, {
+    method: 'POST',
+  });
+}
+
+function parseSseBlock(block: string): ChatStreamEvent | null {
+  let eventName = 'message';
+  const dataLines: string[] = [];
+
+  for (const rawLine of block.split('\n')) {
+    const line = rawLine.replace(/\r$/, '');
+    if (!line || line.startsWith(':')) {
+      continue;
+    }
+    if (line.startsWith('event:')) {
+      eventName = line.slice(6).trim();
+    } else if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+  }
+
+  if (dataLines.length === 0) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(dataLines.join('\n')) as unknown;
+    return { event: eventName, data: parsed } as ChatStreamEvent;
+  } catch {
+    return null;
+  }
+}
+
+async function streamChatPost(
+  url: string,
+  body: Record<string, unknown>,
+  onEvent: (event: ChatStreamEvent) => void,
+): Promise<void> {
+  const response = await fetch(url, {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!response.ok) {
+    const errorBody = (await response.json().catch(() => ({}))) as ApiErrorBody;
+    const message = errorBody.error || `Request failed (${response.status})`;
+    const error = new Error(message) as Error & { status?: number };
+    error.status = response.status;
+    throw error;
+  }
+
+  if (!response.body) {
+    throw new Error('Streaming response body is unavailable.');
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+
+    let sepIndex = buffer.indexOf('\n\n');
+    while (sepIndex !== -1) {
+      const block = buffer.slice(0, sepIndex);
+      buffer = buffer.slice(sepIndex + 2);
+      const evt = parseSseBlock(block);
+      if (evt) {
+        onEvent(evt);
+      }
+      sepIndex = buffer.indexOf('\n\n');
+    }
+  }
+
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    const evt = parseSseBlock(buffer);
+    if (evt) {
+      onEvent(evt);
+    }
+  }
+}
+
+export function sendChatMessage(
+  message: string,
+  onEvent: (event: ChatStreamEvent) => void,
+): Promise<void> {
+  return streamChatPost('/api/chat', { message }, onEvent);
+}
+
+export function confirmChatOrder(
+  onEvent: (event: ChatStreamEvent) => void,
+): Promise<void> {
+  return streamChatPost('/api/chat/confirm', {}, onEvent);
+}
+

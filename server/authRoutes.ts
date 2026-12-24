@@ -282,6 +282,114 @@ export async function requireApiToken(
   }
 }
 
+export async function authenticateSessionOrBearer(
+  pool: Pick<pg.Pool, 'query'>,
+  headers: { authorization?: string; cookie?: string; origin?: string; host?: string; 'x-forwarded-host'?: string | string[] },
+): Promise<
+  | { ok: true; user: SessionUser; authMethod: 'bearer' | 'cookie' }
+  | { ok: false; status: 401 | 403; error: string; wwwAuthenticate?: boolean }
+> {
+  const authHeader = headers.authorization;
+  if (authHeader !== undefined) {
+    const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+    if (!match) {
+      return { ok: false, status: 401, error: 'Unauthorized', wwwAuthenticate: true };
+    }
+    const providedHash = hashToken(match[1]);
+    const result = await pool.query<{
+      id: string;
+      user_id: string;
+      email: string;
+      token_hash: string;
+    }>(
+      `SELECT t.id, t.user_id, u.email, t.token_hash
+      FROM api_tokens t
+      INNER JOIN users u ON u.id = t.user_id
+      WHERE t.token_hash = $1 AND t.revoked_at IS NULL`,
+      [providedHash],
+    );
+    const row = result.rows[0];
+    if (!row || !safeEqualHex(row.token_hash, providedHash)) {
+      return { ok: false, status: 401, error: 'Unauthorized', wwwAuthenticate: true };
+    }
+    void pool
+      .query('UPDATE api_tokens SET last_used_at = NOW() WHERE id = $1', [row.id])
+      .catch(() => {});
+    return {
+      ok: true,
+      user: { id: row.user_id, email: row.email },
+      authMethod: 'bearer',
+    };
+  }
+
+  // Cookie authentication path: always enforce same-origin check.
+  const fakeReq = { headers } as Request;
+  if (!isSameOriginIfPresent(fakeReq)) {
+    return { ok: false, status: 403, error: 'Cross-origin request forbidden' };
+  }
+
+  const rawToken = getSessionTokenFromCookie(fakeReq);
+  if (!rawToken) {
+    return { ok: false, status: 401, error: 'Authentication required' };
+  }
+
+  const sessionId = hashToken(rawToken);
+  const result = await pool.query<{ user_id: string; email: string }>(
+    `SELECT u.id AS user_id, u.email
+    FROM sessions s
+    INNER JOIN users u ON u.id = s.user_id
+    WHERE s.id = $1 AND s.expires_at > NOW()`,
+    [sessionId],
+  );
+  const row = result.rows[0];
+  if (!row) {
+    return { ok: false, status: 401, error: 'Authentication required' };
+  }
+  return {
+    ok: true,
+    user: { id: row.user_id, email: row.email },
+    authMethod: 'cookie',
+  };
+}
+
+export async function requireSessionOrApiToken(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  const pool = getDbPool();
+  if (!pool) {
+    res.status(503).json({ error: 'Database not configured' });
+    return;
+  }
+
+  try {
+    const auth = await authenticateSessionOrBearer(pool, {
+      authorization: req.headers.authorization,
+      cookie: req.headers.cookie,
+      origin: req.headers.origin,
+      host: req.headers.host,
+      'x-forwarded-host': req.headers['x-forwarded-host'],
+    });
+    if (!auth.ok) {
+      if (auth.wwwAuthenticate) {
+        res.setHeader('WWW-Authenticate', 'Bearer');
+      }
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    res.locals.sessionUser = auth.user;
+    res.locals.authMethod = auth.authMethod;
+    next();
+  } catch (error) {
+    console.error(
+      'Auth check failed:',
+      error instanceof Error ? error.message : 'Unknown error',
+    );
+    res.status(500).json({ error: 'Internal server error' });
+  }
+}
+
 let dummyPasswordHashPromise: Promise<string> | null = null;
 function getDummyPasswordHash(): Promise<string> {
   if (!dummyPasswordHashPromise) {

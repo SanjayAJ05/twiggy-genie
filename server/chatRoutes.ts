@@ -1,6 +1,6 @@
 import express, { type Express, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { requireSameOrigin, requireSession } from './authRoutes.ts';
+import { requireSession, requireSessionOrApiToken } from './authRoutes.ts';
 import {
   confirmPendingOrder,
   diagnoseGeminiModel,
@@ -107,8 +107,7 @@ export function registerChatRoutes(app: Express): void {
 
   app.post(
     '/api/chat',
-    requireSameOrigin,
-    requireSession,
+    requireSessionOrApiToken,
     jsonParser,
     async (req: Request, res: Response) => {
       const parsed = chatInputSchema.safeParse(req.body);
@@ -154,8 +153,7 @@ export function registerChatRoutes(app: Express): void {
 
   app.post(
     '/api/chat/confirm',
-    requireSameOrigin,
-    requireSession,
+    requireSessionOrApiToken,
     async (_req: Request, res: Response) => {
       const user = res.locals.sessionUser as SessionUser;
       const pool = getDbPool();

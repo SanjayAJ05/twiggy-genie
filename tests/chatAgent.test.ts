@@ -324,6 +324,13 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
     if (sql.includes('FROM dishes d WHERE d.restaurant_id = ANY($1::text[])')) {
       const rids = new Set(params[0] as string[]);
       let rows = [...target.dishes.values()].filter((d) => rids.has(d.restaurant_id));
+      const allergenMatch = sql.match(/NOT \(d\.allergens && \$(\d+)::text\[\]\)/);
+      if (allergenMatch) {
+        const excluded = new Set(
+          (params[Number(allergenMatch[1]) - 1] as string[]).map((a) => a.toLowerCase()),
+        );
+        rows = rows.filter((d) => !d.allergens.some((a) => excluded.has(a.toLowerCase())));
+      }
       const priceMatch = sql.match(/d\.price <= \$(\d+)/);
       if (priceMatch) {
         const maxPrice = Number(params[Number(priceMatch[1]) - 1]);
@@ -1568,7 +1575,9 @@ describe('Genie chat agent', () => {
       allergens: ['peanut'],
       budget: 500,
     });
-    assert.match(prompt, /not sold in Pune/i);
+    assert.match(prompt, /never say it is not sold or not available in Pune/i);
+    assert.match(prompt, /no <dish> that is safe for your profile in Pune/i);
+    assert.match(prompt, /never suggest relaxing allergies or diet/i);
     assert.match(prompt, /name up to two/i);
     assert.match(prompt, /keeping the requested quantity/i);
     assert.match(prompt, /never claim it is the requested dish/i);
@@ -2223,11 +2232,103 @@ describe('Genie chat agent', () => {
       .filter((e) => e.event === 'text')
       .map((e) => e.data.delta)
       .join('');
-    assert.match(fullText, /pizza is not available/i);
+    assert.match(fullText, /no pizza that is safe for your profile in Bengaluru/i);
+    assert.doesNotMatch(fullText, /is not sold|is not available/i);
     assert.match(fullText, /replaced it/i);
     assert.match(fullText, /2x Plain Idli/i);
     assert.doesNotMatch(fullText, /Which option would you like/i);
     assert.doesNotMatch(fullText, /No safe option is available/i);
+  });
+
+  it('never tells a dairy-allergic user that paneer is not sold and never adds a dairy dish', async () => {
+    const { pool, state } = createFakeDb();
+    // u1 is dairy-allergic; D3 is Paneer Curry (dairy); D1 is Masala Dosa (dairy-free).
+    let capturedSystemInstruction = '';
+
+    // Turn 1: User asks for a paneer dish. Search with dish_query='paneer' returns empty because dairy is filtered out.
+    const { adapter: turn1Model } = createScriptedModel([
+      (req) => {
+        capturedSystemInstruction = req.systemInstruction;
+        return {
+          text: '',
+          steps: [],
+          functionCalls: [{ id: 'pn1', name: 'search_restaurants', arguments: { dish_query: 'paneer' } }],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        };
+      },
+      (req) => {
+        const reply = 'There is no paneer dish that is safe for your profile in Bengaluru.';
+        req.onTextDelta(reply);
+        return {
+          text: reply,
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        };
+      },
+    ]);
+
+    const turn1Events: ChatStreamEvent[] = [];
+    await runChatTurn(pool, 'u1', 'Order something with paneer', (e) => turn1Events.push(e), {
+      model: turn1Model,
+      now: new Date('2026-01-01T10:00:00Z'),
+    });
+
+    assert.match(capturedSystemInstruction, /never say it is not sold or not available in Bengaluru/i);
+    assert.match(capturedSystemInstruction, /no <dish> that is safe for your profile in Bengaluru/i);
+    assert.equal(state.cartItems.size, 0);
+
+    const turn1Text = turn1Events
+      .filter((e) => e.event === 'text')
+      .map((e) => e.data.delta)
+      .join('');
+    assert.doesNotMatch(turn1Text, /is not sold|is not available/i);
+    assert.match(turn1Text, /no paneer dish that is safe for your profile in Bengaluru/i);
+
+    // Turn 2: User asks to choose the best safe option; server-side fallback replaces paneer with dairy-free D1 (Masala Dosa),
+    // never says paneer is not sold or not available, and never adds dairy dish D3.
+    const { adapter: lazyTurn2Model } = createScriptedModel([
+      (req) => {
+        const reply = 'Which option would you like?';
+        req.onTextDelta(reply);
+        return {
+          text: reply,
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        };
+      },
+    ]);
+
+    const turn2Events: ChatStreamEvent[] = [];
+    await runChatTurn(
+      pool,
+      'u1',
+      'choose the best safe option and show the preview',
+      (e) => turn2Events.push(e),
+      {
+        model: lazyTurn2Model,
+        now: new Date('2026-01-01T10:01:00Z'),
+      },
+    );
+
+    assert.equal(state.cartItems.get('u1:D3'), undefined);
+    assert.ok(
+      state.pendingConfirmations.get('u1'),
+      `Expected pending preview, got events: ${JSON.stringify(turn2Events)}`,
+    );
+    assert.equal(state.orders.size, 0);
+    for (const item of state.cartItems.values()) {
+      const dish = state.dishes.get(item.dish_id);
+      assert.ok(dish && !dish.allergens.includes('dairy'), `Unexpected dairy dish in cart: ${item.dish_id}`);
+    }
+
+    const turn2Text = turn2Events
+      .filter((e) => e.event === 'text')
+      .map((e) => e.data.delta)
+      .join('');
+    assert.doesNotMatch(turn2Text, /is not sold|is not available/i);
+    assert.match(turn2Text, /no paneer that is safe for your profile in Bengaluru/i);
   });
 
   it('waits for provider retry delay (max 20s) on 429 before trying fallback models', async () => {

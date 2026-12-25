@@ -53,7 +53,7 @@ The reply is `{"token":"..."}`. Each call creates a fresh user. Signed-in users 
 Needs a recent Node.js (the start script runs TypeScript directly) and a Postgres database.
 
 ```bash
-npm install
+npm install --legacy-peer-deps   # plain npm install stops on a peer version conflict
 cp .env.example .env   # fill in your own values
 npm run dev
 npm test
@@ -97,9 +97,14 @@ The script creates a fresh user for each sample intent, talks to the live chat a
 |---|---|---|---|
 | 1 (24 Dec) | 37/40 | 5 | 0 |
 | 2 (25 Dec) | 38/40 | 3 | 0 |
-| Final | TODO | TODO | TODO |
+| Final (25 Dec, final code) | 38/40 | 1 | 0 |
 
-Run 2 details: average 3.77 tool calls, median latency 11.4 s, p95 39.7 s, estimated cost $0.205 for 40 intents at $0.30 / $2.50 per million input / output tokens. The calls ran on a free tier, so this is an estimate and not a bill. The runs were on different code versions, and model output varies between runs.
+Final run: average 3.63 tool calls, median latency 10.1 s, p95 20.3 s, estimated cost $0.167 for 40 intents at $0.30 / $2.50 per million input / output tokens. The calls ran on a free tier, so this is an estimate and not a bill. The full report, with token counts and transcripts for failures, is in [evals/results-final.md](evals/results-final.md). Model output varies between runs, and the earlier runs used older code.
+
+The two failures in the final run were service errors, and both are counted as failures:
+
+- #6: the Gemini model reported high demand.
+- #27: the eval script's request for a test token failed (`fetch failed`), so no chat took place.
 
 ### What the evals found, and what changed
 

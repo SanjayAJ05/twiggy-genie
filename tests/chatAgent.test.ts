@@ -8,16 +8,24 @@ import {
   consumeInteractionStream,
   diagnoseGeminiModel,
   extractErrorInfo,
+  extractMaxEtaMinutes,
+  extractRequestedQuantity,
+  extractRetryDelayMs,
   getChatHistory,
   getFallbackModelNames,
   getModelChain,
   isAffirmativeConfirmation,
+  isChooseBestOptionRequest,
   isFallbackEligibleError,
+  isPotentialStrayPrefix,
+  MAX_RETRY_AFTER_MS,
   MAX_TOOL_STEPS,
   parsePriceLimitDirective,
+  replyOffersAlternative,
   replyStatesNoSafeOption,
   runChatTurn,
   sanitizeErrorMessage,
+  stripStrayPrefixBeforeFallback,
   summarizeLastToolResults,
   type ChatModelAdapter,
   type ChatStreamEvent,
@@ -2045,5 +2053,278 @@ describe('Genie chat agent', () => {
         .join('');
       assert.doesNotMatch(fullText, /No safe option is available/i);
     }
+  });
+
+  it('never appends no-safe-option notice beside alternatives offered in the reply', async () => {
+    const { pool } = createFakeDb();
+    const events: ChatStreamEvent[] = [];
+    const modelReply = 'Pizza is not available here. Closest safe alternatives: Masala Dosa (200) or Idli (120).';
+    const { adapter } = createScriptedModel([
+      () => ({
+        text: '',
+        steps: [],
+        functionCalls: [{ id: 'p1', name: 'search_restaurants', arguments: { dish_query: 'pizza' } }],
+        usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+      }),
+      (req) => {
+        req.onTextDelta(modelReply);
+        return {
+          text: modelReply,
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        };
+      },
+    ]);
+
+    await runChatTurn(pool, 'u1', 'pizza', (e) => events.push(e), {
+      model: adapter,
+      now: new Date('2026-01-01T10:00:00Z'),
+    });
+
+    const fullText = events
+      .filter((e) => e.event === 'text')
+      .map((e) => e.data.delta)
+      .join('');
+    assert.equal(replyOffersAlternative(modelReply), true);
+    assert.equal(replyOffersAlternative('Everything on the menu costs more than that.'), false);
+    assert.equal(replyOffersAlternative('Try raising your price limit.'), false);
+    assert.equal(fullText, modelReply);
+    assert.doesNotMatch(fullText, /No safe option is available/i);
+  });
+
+  it('removes stray words like "substitute" before the fallback sentence in SSE and saved history', async () => {
+    assert.equal(isPotentialStrayPrefix('sub'), true);
+    assert.equal(isPotentialStrayPrefix('substitute'), true);
+    assert.equal(isPotentialStrayPrefix('Found'), false);
+    assert.equal(stripStrayPrefixBeforeFallback('substitute'), '');
+    assert.equal(stripStrayPrefixBeforeFallback('No match found.\nsubstitute'), 'No match found.');
+    assert.equal(stripStrayPrefixBeforeFallback('I can offer a substitute.'), 'I can offer a substitute.');
+
+    const { pool, state } = createFakeDb();
+    const events: ChatStreamEvent[] = [];
+    const { adapter } = createScriptedModel([
+      () => ({
+        text: '',
+        steps: [],
+        functionCalls: [{ id: 's1', name: 'search_restaurants', arguments: { min_spice: 2 } }],
+        usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+      }),
+      (req) => {
+        req.onTextDelta('sub');
+        req.onTextDelta('stitute');
+        return {
+          text: 'substitute',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        };
+      },
+    ]);
+
+    await runChatTurn(pool, 'u1', 'spicy under 150', (e) => events.push(e), {
+      model: adapter,
+      now: new Date('2026-01-01T10:00:00Z'),
+    });
+
+    const fullText = events
+      .filter((e) => e.event === 'text')
+      .map((e) => e.data.delta)
+      .join('');
+    assert.doesNotMatch(fullText, /substitute/i);
+    assert.equal(fullText, buildNoSafeOptionNotice('Bengaluru', 150));
+
+    const savedAssistant = [...state.chatMessages].reverse().find((m) => m.role === 'assistant');
+    assert.ok(savedAssistant);
+    assert.equal(savedAssistant.content, fullText);
+  });
+
+  it('enforces choose+add+preview in code with requested quantity, replacement note, and no order without yes', async () => {
+    assert.equal(isChooseBestOptionRequest('choose the best safe option and show the preview'), true);
+    assert.equal(isChooseBestOptionRequest('pick the cheapest one'), true);
+    assert.equal(isChooseBestOptionRequest('what are the best options?'), false);
+    assert.equal(isChooseBestOptionRequest('yes'), false);
+    assert.equal(extractRequestedQuantity(['choose the best option', 'order 2 pizza under 300 in 30 minutes']), 2);
+    assert.equal(extractRequestedQuantity(['choose the best option', 'make it two']), 2);
+    assert.equal(extractRequestedQuantity(['choose the best option', 'spicy under 300 in 30 minutes']), 1);
+    assert.equal(extractMaxEtaMinutes(['choose the best option', 'order 2 pizza under 300 in 30 minutes']), 30);
+
+    const { pool, state } = createFakeDb();
+    // Add a safe ₹120 dish so quantity 2 (total 240) fits within ₹300, whereas Masala Dosa (2x200=400) does not.
+    state.dishes.set('D4', {
+      id: 'D4',
+      restaurant_id: 'R1',
+      name: 'Plain Idli',
+      veg_type: 'veg',
+      jain_friendly: true,
+      spice_level: 1,
+      allergens: [],
+      price: 120,
+      prep_minutes: 10,
+      rating: 4.4,
+    });
+
+    // Turn 1: User asks for "order 2 pizza under 300 in 30 minutes" -> pizza search returns empty.
+    const { adapter: turn1Model } = createScriptedModel([
+      () => ({
+        text: '',
+        steps: [],
+        functionCalls: [{ id: 't1s', name: 'search_restaurants', arguments: { dish_query: 'pizza' } }],
+        usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+      }),
+      (req) => {
+        req.onTextDelta('Pizza is not sold in Bengaluru.');
+        return {
+          text: 'Pizza is not sold in Bengaluru.',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        };
+      },
+    ]);
+    await runChatTurn(pool, 'u1', 'order 2 pizza under 300 in 30 minutes', () => {}, {
+      model: turn1Model,
+      now: new Date('2026-01-01T10:00:00Z'),
+    });
+    assert.equal(state.cartItems.size, 0);
+
+    // Turn 2: User says to choose; model ONLY replies with a question (no tool calls!).
+    // Server must pick Plain Idli (2x120 = 240 <= 300), add qty 2, preview_order, say it replaces pizza,
+    // not ask again, and NOT place an order without "yes".
+    const turn2Events: ChatStreamEvent[] = [];
+    const { adapter: lazyModel } = createScriptedModel([
+      (req) => {
+        req.onTextDelta('Which option would you like me to order?');
+        return {
+          text: 'Which option would you like me to order?',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        };
+      },
+    ]);
+    await runChatTurn(pool, 'u1', 'choose the best safe option and show the preview', (e) => turn2Events.push(e), {
+      model: lazyModel,
+      now: new Date('2026-01-01T10:01:00Z'),
+    });
+
+    assert.equal(state.cartItems.get('u1:D4')?.quantity, 2);
+    assert.equal(state.cartItems.get('u1:D1'), undefined);
+    const pending = state.pendingConfirmations.get('u1');
+    assert.ok(pending);
+    assert.equal(state.orders.size, 0);
+
+    const previewEvent = turn2Events.find((e) => e.event === 'preview' && e.data !== null);
+    assert.ok(previewEvent && previewEvent.event === 'preview' && previewEvent.data);
+    assert.equal(previewEvent.data.preview.total, 240);
+    assert.equal(previewEvent.data.preview.items[0]?.quantity, 2);
+
+    const fullText = turn2Events
+      .filter((e) => e.event === 'text')
+      .map((e) => e.data.delta)
+      .join('');
+    assert.match(fullText, /pizza is not available/i);
+    assert.match(fullText, /replaced it/i);
+    assert.match(fullText, /2x Plain Idli/i);
+    assert.doesNotMatch(fullText, /Which option would you like/i);
+    assert.doesNotMatch(fullText, /No safe option is available/i);
+  });
+
+  it('waits for provider retry delay (max 20s) on 429 before trying fallback models', async () => {
+    assert.equal(
+      extractRetryDelayMs(Object.assign(new Error('429'), { headers: new Headers({ 'Retry-After': '7' }) })),
+      7000,
+    );
+    assert.equal(
+      extractRetryDelayMs({
+        status: 429,
+        details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '12.5s' }],
+      }),
+      12500,
+    );
+    assert.equal(
+      extractRetryDelayMs(new Error('Please retry in 35s.')),
+      MAX_RETRY_AFTER_MS,
+    );
+    assert.equal(
+      extractRetryDelayMs(Object.assign(new Error('429'), { headers: { 'retry-after': '120' } })),
+      20000,
+    );
+    assert.equal(extractRetryDelayMs(new Error('429 RESOURCE_EXHAUSTED')), null);
+
+    // Provider says retry in 35s -> waits capped 20000ms, then invokes fallback model.
+    const { pool, state } = createFakeDb();
+    const sleeps: number[] = [];
+    const callOrder: string[] = [];
+    const events: ChatStreamEvent[] = [];
+
+    const primary: ChatModelAdapter = {
+      modelName: 'primary-429-delay',
+      async runTurn() {
+        callOrder.push('primary');
+        throw Object.assign(new Error('429 Quota exceeded. Please retry in 35s.'), {
+          status: 429,
+        });
+      },
+    };
+    const fallback: ChatModelAdapter = {
+      modelName: 'gemini-3.8-flash',
+      async runTurn(req) {
+        callOrder.push(`fallback-after-${sleeps.length}`);
+        req.onTextDelta('Served by fallback after wait.');
+        return {
+          text: 'Served by fallback after wait.',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 3, outputTokens: 5, totalTokens: 8 },
+        };
+      },
+    };
+
+    await runChatTurn(pool, 'u1', 'hello', (e) => events.push(e), {
+      model: primary,
+      fallbackModels: [fallback],
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    assert.deepEqual(sleeps, [20000]);
+    assert.deepEqual(callOrder, ['primary', 'fallback-after-1']);
+    const saved = [...state.chatMessages].reverse().find((m) => m.role === 'assistant');
+    assert.equal(saved?.model, 'gemini-3.8-flash');
+    assert.ok(events.some((e) => e.event === 'done' && e.data.model === 'gemini-3.8-flash'));
+
+    // Single model retry also respects provider retry delay (under 20s cap).
+    const singleSleeps: number[] = [];
+    let singleCalls = 0;
+    const singleModel: ChatModelAdapter = {
+      modelName: 'single-429-delay',
+      async runTurn(req) {
+        singleCalls += 1;
+        if (singleCalls === 1) {
+          throw Object.assign(new Error('429'), {
+            status: 429,
+            details: [{ retryDelay: '4s' }],
+          });
+        }
+        req.onTextDelta('Retried after 4s.');
+        return {
+          text: 'Retried after 4s.',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 2, outputTokens: 3, totalTokens: 5 },
+        };
+      },
+    };
+    const { pool: pool2 } = createFakeDb();
+    await runChatTurn(pool2, 'u1', 'hi', () => {}, {
+      model: singleModel,
+      sleep: async (ms) => {
+        singleSleeps.push(ms);
+      },
+    });
+    assert.deepEqual(singleSleeps, [4000]);
+    assert.equal(singleCalls, 2);
   });
 });

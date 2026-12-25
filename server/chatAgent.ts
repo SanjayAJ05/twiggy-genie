@@ -24,6 +24,7 @@ export const DB_TIMEOUT_MS = 15_000;
 const MAX_RATE_LIMIT_RETRIES = 3;
 const MAX_POST_TOOL_503_RETRIES = 2;
 const RETRY_BASE_DELAY_MS = 400;
+export const MAX_RETRY_AFTER_MS = 20_000;
 const HISTORY_LIMIT = 20;
 
 export type ChatStage = 'history' | 'tools' | 'model' | 'tool_run' | 'confirm' | 'save';
@@ -484,6 +485,307 @@ export function replyStatesNoSafeOption(text: string): boolean {
     /\b(?:no dishes?|no options?|nothing safe)\b[\s\S]{0,40}\b(?:match(?:es|ed)?|available|found|safe|fit|meet)\b/i,
   ];
   return patterns.some((re) => re.test(cleaned));
+}
+
+export function replyOffersAlternative(
+  text: string,
+  knownSafeDishNames: string[] = [],
+): boolean {
+  const cleaned = text.trim();
+  if (!cleaned) {
+    return false;
+  }
+  const patterns = [
+    /\b(?:closest|other|available|safe|best|similar)\s+(?:safe\s+)?(?:alternative|alternatives|option|options|dish|dishes)\s*(?::|is|are|include|-|—)/i,
+    /\balternatives?\s*(?::|is|are|include|-|—)/i,
+    /\binstead,?\s+(?:how\s+about|try|i\s+can\s+add|you\s+can\s+(?:get|order|have|try)|there\s+(?:is|are))\b/i,
+    /\b(?:as\s+an\s+alternative|as\s+alternatives)\b/i,
+    /\b(?:recommend|suggest|offer|go\s+with)\s+(?!raising|increasing|removing|clearing|adjusting|relaxing|changing\s+(?:the|your)\s+(?:limit|budget|price|time|filter)|another\s+dish|a\s+different\s+dish|something\s+else|trying\s+(?:another|a\s+different))/i,
+  ];
+  if (patterns.some((re) => re.test(cleaned))) {
+    return true;
+  }
+  const lower = cleaned.toLowerCase();
+  for (const dishName of knownSafeDishNames) {
+    const trimmedName = dishName.trim().toLowerCase();
+    if (trimmedName.length >= 3 && lower.includes(trimmedName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const STRAY_FALLBACK_WORDS = [
+  'substitute',
+  'substitution',
+  'substitutes',
+  'alternative',
+  'alternatives',
+  'option',
+  'options',
+  'fallback',
+  'replacement',
+  'sorry',
+  'hmm',
+  'wait',
+  'okay',
+  'ok',
+  'sure',
+  'searching',
+  'checking',
+  'none',
+  'nothing',
+  'um',
+  'uh',
+];
+
+const STRAY_LINE_RE =
+  /^(?:substitute|substitution|substitutes|alternative|alternatives|option|options|fallback|replacement|sorry|hmm+|uh+|um+|wait|okay|ok|sure|searching|checking|none|nothing|let\s+me\s+check|one\s+moment|just\s+a\s+moment)[.!:,;\-–—\s]*$/i;
+
+const TRAILING_STRAY_WORD_RE =
+  /(?:^|[\n\r]|(?<!\b(?:a|an|the|no|this|that|good|safe|closest|best|any|as\s+a|for\s+a)\s))\b(?:substitute|substitution|substitutes|alternative|alternatives|fallback|hmm+|uh+|um+)[.!:,;\-–—\s]*$/i;
+
+export function isPotentialStrayPrefix(text: string): boolean {
+  const trimmed = text.trimStart().toLowerCase();
+  if (!trimmed) {
+    return true;
+  }
+  if (trimmed.length > 36) {
+    return false;
+  }
+  if (STRAY_LINE_RE.test(trimmed)) {
+    return true;
+  }
+  const wordOnly = trimmed.replace(/[.!:,;\-–—\s]+$/, '');
+  if (!wordOnly || /[^a-z]/.test(wordOnly)) {
+    return false;
+  }
+  return STRAY_FALLBACK_WORDS.some((word) => word.startsWith(wordOnly));
+}
+
+export function stripStrayPrefixBeforeFallback(text: string): string {
+  let result = text.replace(/\r\n/g, '\n').trim();
+  if (!result) {
+    return '';
+  }
+  if (STRAY_LINE_RE.test(result)) {
+    return '';
+  }
+  const lines = result.split('\n');
+  while (lines.length > 0 && STRAY_LINE_RE.test(lines[lines.length - 1]!.trim())) {
+    lines.pop();
+  }
+  result = lines.join('\n').trim();
+  if (!result) {
+    return '';
+  }
+  if (TRAILING_STRAY_WORD_RE.test(result)) {
+    result = result.replace(TRAILING_STRAY_WORD_RE, '').trim();
+  }
+  return result;
+}
+
+export function isChooseBestOptionRequest(message: string): boolean {
+  const text = message.trim();
+  if (!text || isAffirmativeConfirmation(text)) {
+    return false;
+  }
+  if (/^(?:what|which|show|list)\b/i.test(text)) {
+    return false;
+  }
+  if (text.endsWith('?') && !/^(?:can|could|would|please)\s+/i.test(text)) {
+    return false;
+  }
+  return (
+    /\b(?:choose|pick|select|add|grab)\s+(?:the\s+)?(?:best|top|cheapest|fastest|closest|highest[\s-]?rated|one|any|a\s+safe|safe)\b/i.test(
+      text,
+    ) ||
+    /\b(?:choose|pick|decide)\s+for\s+me\b/i.test(text) ||
+    /\byou\s+(?:choose|pick|decide)\b/i.test(text) ||
+    /\bjust\s+(?:choose|pick|add)\s+(?:one|it|the\s+best)\b/i.test(text)
+  );
+}
+
+const NUMBER_WORDS = new Map<string, number>([
+  ['one', 1],
+  ['a', 1],
+  ['an', 1],
+  ['single', 1],
+  ['two', 2],
+  ['couple', 2],
+  ['pair', 2],
+  ['three', 3],
+  ['four', 4],
+  ['five', 5],
+  ['six', 6],
+  ['seven', 7],
+  ['eight', 8],
+  ['nine', 9],
+  ['ten', 10],
+]);
+
+function parseQuantityToken(token: string): number | null {
+  const lower = token.trim().toLowerCase();
+  if (NUMBER_WORDS.has(lower)) {
+    return NUMBER_WORDS.get(lower)!;
+  }
+  if (/^\d+$/.test(lower)) {
+    const n = Number(lower);
+    if (Number.isInteger(n) && n >= 1 && n <= 20) {
+      return n;
+    }
+  }
+  return null;
+}
+
+export function extractRequestedQuantity(messagesNewestFirst: string[]): number {
+  const numWord = 'one|two|three|four|five|six|seven|eight|nine|ten|couple|pair';
+  for (const raw of messagesNewestFirst) {
+    const text = raw.trim();
+    if (!text) continue;
+    // Strip currency/price limits and time limits so numbers like 300 or 30 mins never become quantities.
+    const scrubbed = text
+      .replace(/(?:₹|rs\.?|inr)\s*\d+(?:,\d{3})*(?:\.\d+)?/gi, ' ')
+      .replace(/\b\d+(?:,\d{3})*(?:\.\d+)?\s*(?:rupees?|rs\.?|inr|bucks)\b/gi, ' ')
+      .replace(
+        /\b(?:under|below|less\s+than|within|up\s*to|upto|at\s+most|no\s+more\s+than|max(?:imum)?|price\s+limit|budget\s+of)\s+\d+(?:,\d{3})*(?:\.\d+)?\b/gi,
+        ' ',
+      )
+      .replace(/\b\d+\s*(?:min|mins|minute|minutes|hr|hrs|hour|hours|sec|secs|second|seconds|km|kms|star|stars)\b/gi, ' ')
+      .replace(/\bspice(?:\s+level)?\s*\d+\b/gi, ' ');
+
+    const patterns = [
+      new RegExp(`\\bmake\\s+(?:it|that|them)\\s+(${numWord}|\\d+)\\b`, 'i'),
+      new RegExp(`\\b(?:qty|quantity)\\s*(?:of|:|=)?\\s*(${numWord}|\\d+)\\b`, 'i'),
+      /\b(\d+)\s*x\b/i,
+      /\bx\s*(\d+)\b/i,
+      new RegExp(`\\bfor\\s+(${numWord}|\\d+)\\s+(?:people|persons?|folks?|guests?)\\b`, 'i'),
+      new RegExp(`\\b(${numWord}|\\d+)\\s+(?:plates?|pieces?|bowls?|boxes?|packs?|servings?|portions?|orders?|items?|dishes?|of\\s+them|of\\s+it|of\\s+that)\\b`, 'i'),
+      new RegExp(`\\b(?:order|get|add|want|give\\s+me|send|grab|choose|pick|need|bring|buy)\\s+(?:me\\s+)?(${numWord}|\\d+)\\b(?!\\s*(?:%|percent))`, 'i'),
+    ];
+    for (const re of patterns) {
+      const m = scrubbed.match(re);
+      if (m?.[1]) {
+        const parsed = parseQuantityToken(m[1]);
+        if (parsed !== null) {
+          return parsed;
+        }
+      }
+    }
+  }
+  return 1;
+}
+
+export function extractMaxEtaMinutes(messagesNewestFirst: string[]): number | null {
+  for (const raw of messagesNewestFirst) {
+    const text = raw.trim();
+    if (!text) continue;
+    const m = text.match(
+      /\b(?:in|under|within|below|less\s+than|max(?:imum)?(?:\s+eta)?(?:\s+of)?|at\s+most|no\s+more\s+than)\s+(\d{1,3})\s*(?:min|mins|minute|minutes)\b/i,
+    );
+    if (m?.[1]) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n >= 1 && n <= 240) {
+        return n;
+      }
+    }
+  }
+  return null;
+}
+
+interface AutoChooseCandidate {
+  restaurantId: string;
+  restaurantName: string;
+  acceptingOrders: boolean;
+  etaMinutes: number;
+  dishId: string;
+  dishName: string;
+  price: number;
+  rating: number;
+}
+
+function extractCandidatesFromSearchPayload(
+  payload: unknown,
+  activePriceLimit: number | null,
+): AutoChooseCandidate[] {
+  if (!payload || typeof payload !== 'object') {
+    return [];
+  }
+  const obj = payload as Record<string, unknown>;
+  if (!Array.isArray(obj.restaurants)) {
+    return [];
+  }
+  const out: AutoChooseCandidate[] = [];
+  for (const rawRest of obj.restaurants) {
+    if (!rawRest || typeof rawRest !== 'object') continue;
+    const r = rawRest as Record<string, unknown>;
+    const restaurantId = typeof r.id === 'string' ? r.id : '';
+    const restaurantName = typeof r.name === 'string' ? r.name : restaurantId;
+    const acceptingOrders = r.accepting_orders !== false;
+    const restEta = typeof r.eta_minutes === 'number' ? r.eta_minutes : 999;
+    const restRating = typeof r.rating === 'number' ? r.rating : 0;
+    const dishes = Array.isArray(r.safe_dishes)
+      ? r.safe_dishes
+      : Array.isArray(r.matching_dishes)
+        ? r.matching_dishes
+        : [];
+    for (const rawDish of dishes) {
+      if (!rawDish || typeof rawDish !== 'object') continue;
+      const d = rawDish as Record<string, unknown>;
+      const dishId = typeof d.id === 'string' ? d.id : '';
+      const dishName = typeof d.name === 'string' ? d.name : dishId;
+      const price = typeof d.price === 'number' ? d.price : Number.POSITIVE_INFINITY;
+      if (!restaurantId || !dishId || !Number.isFinite(price)) continue;
+      if (activePriceLimit !== null && price > activePriceLimit) continue;
+      const etaMinutes = typeof d.eta_minutes === 'number' ? d.eta_minutes : restEta;
+      const rating = typeof d.rating === 'number' ? d.rating : restRating;
+      out.push({
+        restaurantId,
+        restaurantName,
+        acceptingOrders,
+        etaMinutes,
+        dishId,
+        dishName,
+        price,
+        rating,
+      });
+    }
+  }
+  return out;
+}
+
+function rankBestCandidate(
+  candidates: AutoChooseCandidate[],
+  quantity: number,
+  activePriceLimit: number | null,
+  maxEtaMinutes: number | null,
+  preferredRestaurantId: string | null = null,
+): AutoChooseCandidate | null {
+  const seen = new Set<string>();
+  const eligible = candidates.filter((c) => {
+    const key = `${c.restaurantId}:${c.dishId}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    if (!c.acceptingOrders) return false;
+    if (activePriceLimit !== null && c.price * quantity > activePriceLimit) return false;
+    if (maxEtaMinutes !== null && c.etaMinutes > maxEtaMinutes) return false;
+    return true;
+  });
+  if (eligible.length === 0) {
+    return null;
+  }
+  eligible.sort((a, b) => {
+    if (preferredRestaurantId) {
+      const aPref = a.restaurantId === preferredRestaurantId ? 0 : 1;
+      const bPref = b.restaurantId === preferredRestaurantId ? 0 : 1;
+      if (aPref !== bPref) return aPref - bPref;
+    }
+    if (b.rating !== a.rating) return b.rating - a.rating;
+    if (a.etaMinutes !== b.etaMinutes) return a.etaMinutes - b.etaMinutes;
+    if (a.price !== b.price) return a.price - b.price;
+    return a.dishId.localeCompare(b.dishId);
+  });
+  return eligible[0]!;
 }
 
 export function buildNoSafeOptionNotice(
@@ -1258,6 +1560,191 @@ function buildAdapterChain(options?: ChatOptions): ChatModelAdapter[] {
   return adapters;
 }
 
+function parseDurationToMs(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const msMatch = trimmed.match(/^(\d+(?:\.\d+)?)\s*ms$/i);
+  if (msMatch?.[1]) {
+    const val = Number(msMatch[1]);
+    return Number.isFinite(val) && val > 0 ? Math.round(val) : null;
+  }
+  const secMatch = trimmed.match(/^(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?$/i);
+  if (secMatch?.[1]) {
+    const val = Number(secMatch[1]);
+    return Number.isFinite(val) && val > 0 ? Math.round(val * 1000) : null;
+  }
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const val = Number(trimmed);
+    return Number.isFinite(val) && val > 0 ? Math.round(val * 1000) : null;
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) {
+    const delta = parsedDate - Date.now();
+    return delta > 0 ? Math.round(delta) : null;
+  }
+  return null;
+}
+
+function readHeaderValue(headers: unknown, name: string): string | null {
+  if (!headers || typeof headers !== 'object') {
+    return null;
+  }
+  const withGet = headers as { get?: (key: string) => string | null };
+  if (typeof withGet.get === 'function') {
+    const val = withGet.get(name);
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  const lowerTarget = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+    if (k.toLowerCase() === lowerTarget && (typeof v === 'string' || typeof v === 'number')) {
+      return String(v).trim();
+    }
+  }
+  return null;
+}
+
+function extractRetryInfoFromDetails(details: unknown): number | null {
+  if (!Array.isArray(details)) {
+    return null;
+  }
+  for (const entry of details) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const delay = rec.retryDelay ?? rec.retry_delay;
+    if (typeof delay === 'string') {
+      const parsed = parseDurationToMs(delay);
+      if (parsed !== null) return parsed;
+    } else if (typeof delay === 'number' && Number.isFinite(delay) && delay > 0) {
+      return Math.round(delay * 1000);
+    } else if (delay && typeof delay === 'object') {
+      const dObj = delay as { seconds?: unknown; nanos?: unknown };
+      const sec = typeof dObj.seconds === 'number' || typeof dObj.seconds === 'string' ? Number(dObj.seconds) : 0;
+      const nanos = typeof dObj.nanos === 'number' ? dObj.nanos : 0;
+      const total = Math.round(sec * 1000 + nanos / 1_000_000);
+      if (Number.isFinite(total) && total > 0) return total;
+    }
+  }
+  return null;
+}
+
+export function extractRetryDelayMs(
+  error: unknown,
+  maxMs = MAX_RETRY_AFTER_MS,
+): number | null {
+  let detected: number | null = null;
+
+  if (error && typeof error === 'object') {
+    const rec = error as Record<string, unknown>;
+
+    const explicitMs = rec.retryAfterMs ?? rec.retry_after_ms;
+    if (typeof explicitMs === 'number' && Number.isFinite(explicitMs) && explicitMs > 0) {
+      detected = Math.round(explicitMs);
+    }
+
+    if (detected === null) {
+      const retryAfter = rec.retryAfter ?? rec.retry_after;
+      if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > 0) {
+        detected = Math.round(retryAfter * 1000);
+      } else if (typeof retryAfter === 'string') {
+        detected = parseDurationToMs(retryAfter);
+      }
+    }
+
+    if (detected === null) {
+      const retryDelay = rec.retryDelay ?? rec.retry_delay;
+      if (typeof retryDelay === 'string') {
+        detected = parseDurationToMs(retryDelay);
+      } else if (typeof retryDelay === 'number' && Number.isFinite(retryDelay) && retryDelay > 0) {
+        detected = Math.round(retryDelay * 1000);
+      }
+    }
+
+    if (detected === null) {
+      const headerVal =
+        readHeaderValue(rec.headers, 'retry-after') ??
+        readHeaderValue((rec.response as { headers?: unknown } | undefined)?.headers, 'retry-after');
+      if (headerVal) {
+        detected = parseDurationToMs(headerVal);
+      }
+    }
+
+    if (detected === null) {
+      detected =
+        extractRetryInfoFromDetails(rec.details) ??
+        extractRetryInfoFromDetails((rec.error as { details?: unknown } | undefined)?.details);
+    }
+  }
+
+  if (detected === null) {
+    const message =
+      error instanceof Error
+        ? error.message
+        : typeof error === 'string'
+          ? error
+          : error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
+            ? String((error as { message: string }).message)
+            : '';
+    if (message) {
+      const match =
+        message.match(/retryDelay["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?\s*(?:ms|s))/i) ??
+        message.match(/retry\s+(?:in|after)\s+(\d+(?:\.\d+)?\s*(?:ms|s|sec(?:ond)?s?))/i) ??
+        message.match(/retry-after["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i);
+      if (match?.[1]) {
+        detected = parseDurationToMs(match[1]);
+      }
+    }
+  }
+
+  if (detected === null || !Number.isFinite(detected) || detected <= 0) {
+    return null;
+  }
+  return Math.min(Math.round(detected), maxMs);
+}
+
+async function sleepWithAbort(
+  sleep: (ms: number) => Promise<void>,
+  ms: number,
+  parentSignal?: AbortSignal,
+): Promise<void> {
+  if (ms <= 0) return;
+  if (parentSignal?.aborted) {
+    const abortErr = new Error('Client disconnected');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+  if (!parentSignal) {
+    await sleep(ms);
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      const abortErr = new Error('Client disconnected');
+      abortErr.name = 'AbortError';
+      reject(abortErr);
+    };
+    parentSignal.addEventListener('abort', onAbort, { once: true });
+    sleep(ms).then(
+      () => {
+        if (settled) return;
+        settled = true;
+        parentSignal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        parentSignal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 async function runModelWithRetry(
   adapter: ChatModelAdapter,
   request: ModelTurnRequest,
@@ -1325,15 +1812,19 @@ async function runModelWithRetry(
         unavailableAttempts < max503Retries;
 
       if (canRetryRateLimit) {
-        const delayMs = RETRY_BASE_DELAY_MS * Math.pow(2, rateLimitAttempts);
+        const providerDelayMs = extractRetryDelayMs(error, MAX_RETRY_AFTER_MS);
+        const delayMs =
+          providerDelayMs !== null
+            ? providerDelayMs
+            : RETRY_BASE_DELAY_MS * Math.pow(2, rateLimitAttempts);
         rateLimitAttempts += 1;
-        await sleep(delayMs);
+        await sleepWithAbort(sleep, delayMs, parentSignal);
         continue;
       }
       if (canRetryUnavailable) {
         const delayMs = RETRY_BASE_DELAY_MS * Math.pow(2, unavailableAttempts);
         unavailableAttempts += 1;
-        await sleep(delayMs);
+        await sleepWithAbort(sleep, delayMs, parentSignal);
         continue;
       }
 
@@ -1393,6 +1884,12 @@ async function runModelWithFallback(
       }
       const nextAdapter = candidates[idx + 1]!;
       options.onFallback?.(adapter.modelName, nextAdapter.modelName, error);
+      if (isRateLimitError(error)) {
+        const retryDelayMs = extractRetryDelayMs(error, MAX_RETRY_AFTER_MS);
+        if (retryDelayMs !== null && retryDelayMs > 0) {
+          await sleepWithAbort(options.sleep, retryDelayMs, options.parentSignal);
+        }
+      }
     }
   }
 
@@ -2084,16 +2581,43 @@ export async function runChatTurn(
     );
     const previousMessages = [...historyRes.rows].reverse().slice(0, -1);
 
-    // Find the last assistant turn with tool results so follow-ups like "add it" have exact IDs.
+    // Find the last assistant turn with tool results so follow-ups like "add it" have exact IDs
+    // and server-enforced choose+preview knows prior candidates / missing dishes.
     let lastToolSummary: string | null = null;
+    const prevSafeCandidates: AutoChooseCandidate[] = [];
+    const prevMissingDishQueries: string[] = [];
+    let prevMissingRestaurant = false;
+    let prevSearchArgs: Record<string, unknown> | null = null;
+    const previousUserTextsNewestFirst: string[] = [];
     for (let i = previousMessages.length - 1; i >= 0; i -= 1) {
       const msg = previousMessages[i]!;
-      if (msg.role === 'assistant') {
+      if (msg.role === 'user' && typeof msg.content === 'string' && msg.content.trim()) {
+        previousUserTextsNewestFirst.push(msg.content);
+      } else if (msg.role === 'assistant') {
         const parsedCalls = parseJsonValue<ChatToolTraceEntry[]>(msg.tool_calls ?? [], []);
-        const summary = summarizeLastToolResults(parsedCalls);
-        if (summary) {
-          lastToolSummary = summary;
-          break;
+        if (!lastToolSummary) {
+          const summary = summarizeLastToolResults(parsedCalls);
+          if (summary) {
+            lastToolSummary = summary;
+          }
+        }
+        for (const call of parsedCalls) {
+          if (call.name === 'search_restaurants' && call.ok) {
+            const cands = extractCandidatesFromSearchPayload(call.result, activePriceLimit);
+            prevSafeCandidates.push(...cands);
+            if (!prevSearchArgs && call.args && typeof call.args === 'object') {
+              prevSearchArgs = call.args;
+            }
+            const dq = typeof call.args?.dish_query === 'string' ? call.args.dish_query.trim() : '';
+            if (dq && cands.length === 0) {
+              prevMissingDishQueries.push(dq);
+            }
+            if (call.args?.cuisine && cands.length === 0) {
+              prevMissingRestaurant = true;
+            }
+          } else if (call.name === 'get_menu' && !call.ok) {
+            prevMissingRestaurant = true;
+          }
         }
       }
     }
@@ -2122,9 +2646,12 @@ export async function runChatTurn(
       content: [{ type: 'text', text: trimmedMessage }],
     });
 
+    const isChooseRequest = isChooseBestOptionRequest(trimmedMessage);
     const toolCallsTrace: ChatToolTraceEntry[] = [];
     const failedCallCounts = new Map<string, number>();
     let accumulatedText = '';
+    let pendingTextBuffer = '';
+    let textBufferFlushed = false;
     let inputTokens = 0;
     let outputTokens = 0;
     let totalTokens = 0;
@@ -2139,6 +2666,35 @@ export async function runChatTurn(
     let sawEmptySearch = false;
     let sawPriceLimitBlock = false;
     let sawSuccessfulAddOrPreview = false;
+    const currentSafeCandidates: AutoChooseCandidate[] = [];
+    const currentMissingDishQueries: string[] = [];
+    let currentMissingRestaurant = false;
+    let lastSearchArgs: Record<string, unknown> | null = null;
+    const knownSafeDishNames = new Set<string>(prevSafeCandidates.map((c) => c.dishName));
+
+    const flushPendingText = () => {
+      if (pendingTextBuffer.length > 0) {
+        emit({ event: 'text', data: { delta: pendingTextBuffer } });
+        pendingTextBuffer = '';
+      }
+      textBufferFlushed = true;
+    };
+
+    const handleModelTextDelta = (delta: string) => {
+      accumulatedText += delta;
+      if (isChooseRequest && !previewJustSaved) {
+        pendingTextBuffer += delta;
+        return;
+      }
+      if (!textBufferFlushed) {
+        pendingTextBuffer += delta;
+        if (!isPotentialStrayPrefix(pendingTextBuffer)) {
+          flushPendingText();
+        }
+        return;
+      }
+      emit({ event: 'text', data: { delta } });
+    };
 
     currentStage = 'tools';
     emit({ event: 'status', data: { stage: 'tools', label: 'Loading tools…' } });
@@ -2178,22 +2734,23 @@ export async function runChatTurn(
               systemInstruction,
               input: [...baseInput, ...turnSteps],
               tools: modelTools,
-              onTextDelta: (delta) => {
-                accumulatedText += delta;
-                emit({ event: 'text', data: { delta } });
-              },
+              onTextDelta: handleModelTextDelta,
             },
             {
               sleep,
               timeoutMs: geminiTimeoutMs,
               parentSignal: options?.signal,
               retry503AfterToolCalls: turnHasToolSteps,
-              onFallback: (_failedModel, nextModel) => {
+              onFallback: (_failedModel, nextModel, err) => {
+                const waitMs = isRateLimitError(err) ? extractRetryDelayMs(err, MAX_RETRY_AFTER_MS) : null;
                 emit({
                   event: 'status',
                   data: {
                     stage: 'model',
-                    label: `Retrying with ${nextModel}…`,
+                    label:
+                      waitMs && waitMs > 0
+                        ? `Rate limited, waiting ${Math.ceil(waitMs / 1000)}s before ${nextModel}…`
+                        : `Retrying with ${nextModel}…`,
                   },
                 });
               },
@@ -2390,11 +2947,47 @@ export async function runChatTurn(
 
             if (ok && (call.name === 'search_restaurants' || call.name === 'get_menu')) {
               const safeCount = countSafeDishesInToolResult(call.name, payload, activePriceLimit);
+              if (call.name === 'search_restaurants') {
+                lastSearchArgs = call.arguments;
+                const cands = extractCandidatesFromSearchPayload(payload, activePriceLimit);
+                currentSafeCandidates.push(...cands);
+                for (const c of cands) {
+                  knownSafeDishNames.add(c.dishName);
+                }
+                const dq =
+                  typeof call.arguments.dish_query === 'string'
+                    ? call.arguments.dish_query.trim()
+                    : '';
+                if (dq && safeCount === 0) {
+                  currentMissingDishQueries.push(dq);
+                }
+                if (call.arguments.cuisine && safeCount === 0) {
+                  currentMissingRestaurant = true;
+                }
+              } else if (payload && typeof payload === 'object') {
+                const dishes = (payload as { dishes?: unknown }).dishes;
+                if (Array.isArray(dishes)) {
+                  for (const rawDish of dishes) {
+                    if (!rawDish || typeof rawDish !== 'object') continue;
+                    const d = rawDish as Record<string, unknown>;
+                    if (d.allowed === false) continue;
+                    const price = typeof d.price === 'number' ? d.price : null;
+                    if (activePriceLimit !== null && price !== null && price > activePriceLimit) {
+                      continue;
+                    }
+                    if (typeof d.name === 'string') {
+                      knownSafeDishNames.add(d.name);
+                    }
+                  }
+                }
+              }
               if (safeCount > 0) {
                 sawAnySafeOption = true;
               } else if (call.name === 'search_restaurants') {
                 sawEmptySearch = true;
               }
+            } else if (!ok && call.name === 'get_menu') {
+              currentMissingRestaurant = true;
             }
 
             if (
@@ -2464,34 +3057,345 @@ export async function runChatTurn(
             break;
           }
         }
+
+        // Server-enforced choose+add+preview: when user explicitly asks to choose and the model
+        // only replied in text (without saving a preview), pick the best safe option within stated
+        // limits, add it with the requested quantity, and call preview_order in the same turn.
+        // Never calls place_order — explicit "yes" is still required.
+        if (isChooseRequest && !previewJustSaved) {
+          currentStage = 'tool_run';
+          const userMessagesNewestFirst = [trimmedMessage, ...previousUserTextsNewestFirst];
+          const requestedQty = extractRequestedQuantity(userMessagesNewestFirst);
+          const rawSearchArgs = lastSearchArgs ?? prevSearchArgs;
+          const maxEtaMinutes =
+            extractMaxEtaMinutes(userMessagesNewestFirst) ??
+            (typeof rawSearchArgs?.max_eta_minutes === 'number' &&
+            Number.isFinite(rawSearchArgs.max_eta_minutes)
+              ? rawSearchArgs.max_eta_minutes
+              : null);
+          const minSpice =
+            typeof rawSearchArgs?.min_spice === 'number' && Number.isFinite(rawSearchArgs.min_spice)
+              ? rawSearchArgs.min_spice
+              : undefined;
+          const veg = rawSearchArgs?.veg === true ? true : undefined;
+          const cuisine =
+            typeof rawSearchArgs?.cuisine === 'string' && rawSearchArgs.cuisine.trim()
+              ? rawSearchArgs.cuisine.trim()
+              : undefined;
+
+          const currentCartBeforeChoose = await withTimeout(
+            viewCart(pool, userId),
+            dbTimeoutMs,
+            'tool_run',
+          );
+
+          let allCandidates: AutoChooseCandidate[] =
+            currentSafeCandidates.length > 0 ? [...currentSafeCandidates] : [...prevSafeCandidates];
+          let replacesUnavailableRestaurant = currentMissingRestaurant || prevMissingRestaurant;
+
+          let best = rankBestCandidate(
+            allCandidates,
+            requestedQty,
+            activePriceLimit,
+            maxEtaMinutes,
+            currentCartBeforeChoose.restaurant_id,
+          );
+
+          const runAutoSearch = async (args: Record<string, unknown>) => {
+            const callId = generateId();
+            emit({
+              event: 'status',
+              data: { stage: 'tool_run', label: 'Running search_restaurants…' },
+            });
+            emit({
+              event: 'tool_call',
+              data: { id: callId, name: 'search_restaurants', args },
+            });
+            const mcpRes = await withTimeout(
+              mcpClient.callTool({ name: 'search_restaurants', arguments: args }),
+              mcpTimeoutMs,
+              'tool_run',
+            );
+            const extracted = extractMcpToolPayload(mcpRes);
+            emit({
+              event: 'tool_result',
+              data: { id: callId, name: 'search_restaurants', ok: extracted.ok, result: extracted.payload },
+            });
+            toolCallsTrace.push({
+              id: callId,
+              name: 'search_restaurants',
+              args,
+              ok: extracted.ok,
+              result: extracted.payload,
+            });
+            if (extracted.ok) {
+              const found = extractCandidatesFromSearchPayload(extracted.payload, activePriceLimit);
+              for (const c of found) {
+                knownSafeDishNames.add(c.dishName);
+              }
+              return found;
+            }
+            return [];
+          };
+
+          if (!best) {
+            const searchArgs: Record<string, unknown> = {};
+            if (activePriceLimit !== null) searchArgs.max_price = activePriceLimit;
+            if (maxEtaMinutes !== null) searchArgs.max_eta_minutes = maxEtaMinutes;
+            if (minSpice !== undefined) searchArgs.min_spice = minSpice;
+            if (veg !== undefined) searchArgs.veg = veg;
+            if (cuisine) searchArgs.cuisine = cuisine;
+
+            const searched = await runAutoSearch(searchArgs);
+            allCandidates = [...allCandidates, ...searched];
+            best = rankBestCandidate(
+              allCandidates,
+              requestedQty,
+              activePriceLimit,
+              maxEtaMinutes,
+              currentCartBeforeChoose.restaurant_id,
+            );
+
+            if (!best && cuisine) {
+              const broaderArgs: Record<string, unknown> = {};
+              if (activePriceLimit !== null) broaderArgs.max_price = activePriceLimit;
+              if (maxEtaMinutes !== null) broaderArgs.max_eta_minutes = maxEtaMinutes;
+              if (minSpice !== undefined) broaderArgs.min_spice = minSpice;
+              if (veg !== undefined) broaderArgs.veg = veg;
+              const broader = await runAutoSearch(broaderArgs);
+              allCandidates = [...allCandidates, ...broader];
+              best = rankBestCandidate(
+                allCandidates,
+                requestedQty,
+                activePriceLimit,
+                maxEtaMinutes,
+                currentCartBeforeChoose.restaurant_id,
+              );
+              if (best) {
+                replacesUnavailableRestaurant = true;
+              }
+            }
+          }
+
+          if (best) {
+            sawAnySafeOption = true;
+
+            // If cart has items from a different restaurant, clear them via MCP so the replacement succeeds.
+            if (
+              currentCartBeforeChoose.restaurant_id !== null &&
+              currentCartBeforeChoose.restaurant_id !== best.restaurantId
+            ) {
+              for (const oldItem of currentCartBeforeChoose.items) {
+                const rmCallId = generateId();
+                const rmArgs = { dish_id: oldItem.dish_id, quantity: 0, mode: 'set' };
+                emit({ event: 'tool_call', data: { id: rmCallId, name: 'add_to_cart', args: rmArgs } });
+                const rmRes = await withTimeout(
+                  mcpClient.callTool({ name: 'add_to_cart', arguments: rmArgs }),
+                  mcpTimeoutMs,
+                  'tool_run',
+                );
+                const rmExtracted = extractMcpToolPayload(rmRes);
+                emit({
+                  event: 'tool_result',
+                  data: { id: rmCallId, name: 'add_to_cart', ok: rmExtracted.ok, result: rmExtracted.payload },
+                });
+                toolCallsTrace.push({
+                  id: rmCallId,
+                  name: 'add_to_cart',
+                  args: rmArgs,
+                  ok: rmExtracted.ok,
+                  result: rmExtracted.payload,
+                });
+                if (rmExtracted.ok) {
+                  emit({ event: 'cart', data: rmExtracted.payload as CartView });
+                }
+              }
+            }
+
+            const addArgs = { dish_id: best.dishId, quantity: requestedQty, mode: 'set' };
+            const limitCheck =
+              activePriceLimit !== null
+                ? await withTimeout(
+                    checkAddToCartPriceLimit(pool, userId, addArgs, activePriceLimit),
+                    dbTimeoutMs,
+                    'tool_run',
+                  )
+                : { blocked: false as const };
+
+            const addCallId = generateId();
+            emit({
+              event: 'status',
+              data: { stage: 'tool_run', label: 'Running add_to_cart…' },
+            });
+            emit({
+              event: 'tool_call',
+              data: { id: addCallId, name: 'add_to_cart', args: addArgs },
+            });
+
+            if (limitCheck.blocked) {
+              sawPriceLimitBlock = true;
+              emit({
+                event: 'tool_result',
+                data: { id: addCallId, name: 'add_to_cart', ok: false, result: limitCheck.payload },
+              });
+              toolCallsTrace.push({
+                id: addCallId,
+                name: 'add_to_cart',
+                args: addArgs,
+                ok: false,
+                result: limitCheck.payload,
+              });
+            } else {
+              const addRes = await withTimeout(
+                mcpClient.callTool({ name: 'add_to_cart', arguments: addArgs }),
+                mcpTimeoutMs,
+                'tool_run',
+              );
+              const addExtracted = extractMcpToolPayload(addRes);
+              emit({
+                event: 'tool_result',
+                data: { id: addCallId, name: 'add_to_cart', ok: addExtracted.ok, result: addExtracted.payload },
+              });
+              toolCallsTrace.push({
+                id: addCallId,
+                name: 'add_to_cart',
+                args: addArgs,
+                ok: addExtracted.ok,
+                result: addExtracted.payload,
+              });
+              if (addExtracted.ok) {
+                sawSuccessfulAddOrPreview = true;
+                emit({ event: 'cart', data: addExtracted.payload as CartView });
+
+                const previewCallId = generateId();
+                emit({
+                  event: 'status',
+                  data: { stage: 'tool_run', label: 'Running preview_order…' },
+                });
+                emit({
+                  event: 'tool_call',
+                  data: { id: previewCallId, name: 'preview_order', args: {} },
+                });
+                const previewRes = await withTimeout(
+                  mcpClient.callTool({ name: 'preview_order', arguments: {} }),
+                  mcpTimeoutMs,
+                  'tool_run',
+                );
+                const previewExtracted = extractMcpToolPayload(previewRes);
+                const previewPayload = previewExtracted.payload as PreviewOrderResult;
+                const exceedsLimit =
+                  previewExtracted.ok &&
+                  activePriceLimit !== null &&
+                  Number(previewPayload?.total ?? 0) > activePriceLimit;
+                if (exceedsLimit) {
+                  sawPriceLimitBlock = true;
+                  const errPayload = {
+                    code: 'PRICE_LIMIT_EXCEEDED',
+                    message: `Cannot show preview because its total (${String(previewPayload.total)}) exceeds the user-stated price limit of ${activePriceLimit}.`,
+                    reasons: [`Preview total exceeds active price limit ${activePriceLimit}.`],
+                  };
+                  emit({
+                    event: 'tool_result',
+                    data: { id: previewCallId, name: 'preview_order', ok: false, result: errPayload },
+                  });
+                  toolCallsTrace.push({
+                    id: previewCallId,
+                    name: 'preview_order',
+                    args: {},
+                    ok: false,
+                    result: errPayload,
+                  });
+                } else {
+                  emit({
+                    event: 'tool_result',
+                    data: { id: previewCallId, name: 'preview_order', ok: previewExtracted.ok, result: previewExtracted.payload },
+                  });
+                  toolCallsTrace.push({
+                    id: previewCallId,
+                    name: 'preview_order',
+                    args: {},
+                    ok: previewExtracted.ok,
+                    result: previewExtracted.payload,
+                  });
+                  if (previewExtracted.ok) {
+                    previewJustSaved = await withTimeout(
+                      savePendingConfirmation(pool, userId, previewPayload),
+                      dbTimeoutMs,
+                      'tool_run',
+                    );
+                    emit({ event: 'preview', data: previewJustSaved });
+
+                    const missingDish = [...currentMissingDishQueries, ...prevMissingDishQueries].find(
+                      (q) => !best!.dishName.toLowerCase().includes(q.toLowerCase()),
+                    );
+                    const lead = missingDish
+                      ? `${missingDish} is not available in ${profile.city}, so I replaced it with the best safe option: ${requestedQty}x ${best.dishName} from ${best.restaurantName}.`
+                      : replacesUnavailableRestaurant
+                        ? `The requested restaurant is not available, so I replaced it with the best safe option: ${requestedQty}x ${best.dishName} from ${best.restaurantName}.`
+                        : `I chose the best safe option: ${requestedQty}x ${best.dishName} from ${best.restaurantName}.`;
+                    const summaryText = `${lead}\n${formatPreviewSummary(previewPayload)}`;
+                    pendingTextBuffer = '';
+                    textBufferFlushed = true;
+                    accumulatedText = summaryText;
+                    emit({ event: 'text', data: { delta: summaryText } });
+                  }
+                }
+              }
+            }
+          } else {
+            sawEmptySearch = true;
+          }
+        }
       },
       mcpTimeoutMs,
     );
 
     if (!accumulatedText.trim() && previewJustSaved) {
+      pendingTextBuffer = '';
+      textBufferFlushed = true;
       const fallback = formatPreviewSummary((previewJustSaved as PendingConfirmationState).preview);
       accumulatedText = fallback;
       emit({ event: 'text', data: { delta: fallback } });
-    }
+    } else if (!previewJustSaved) {
+      const hasAlternativesInReply = replyOffersAlternative(
+        accumulatedText,
+        [...knownSafeDishNames],
+      );
+      const shouldAppendNoSafeOption =
+        !sawAnySafeOption &&
+        !sawSuccessfulAddOrPreview &&
+        (sawEmptySearch || sawPriceLimitBlock) &&
+        !replyStatesNoSafeOption(accumulatedText) &&
+        !hasAlternativesInReply;
 
-    if (
-      !previewJustSaved &&
-      !sawAnySafeOption &&
-      !sawSuccessfulAddOrPreview &&
-      (sawEmptySearch || sawPriceLimitBlock) &&
-      !replyStatesNoSafeOption(accumulatedText)
-    ) {
-      let hasSafeCartItemWithinLimit = false;
-      if (sawPriceLimitBlock && !sawEmptySearch && activePriceLimit !== null) {
-        const cartNow = await withTimeout(viewCart(pool, userId), dbTimeoutMs, 'save');
-        hasSafeCartItemWithinLimit = cartNow.items.length > 0 && cartNow.total <= activePriceLimit;
+      if (shouldAppendNoSafeOption) {
+        let hasSafeCartItemWithinLimit = false;
+        if (sawPriceLimitBlock && !sawEmptySearch && activePriceLimit !== null) {
+          const cartNow = await withTimeout(viewCart(pool, userId), dbTimeoutMs, 'save');
+          hasSafeCartItemWithinLimit = cartNow.items.length > 0 && cartNow.total <= activePriceLimit;
+        }
+        if (!hasSafeCartItemWithinLimit) {
+          const notice = buildNoSafeOptionNotice(profile.city, activePriceLimit);
+          // Drop any buffered stray word (e.g. "substitute") so it is never emitted on SSE or saved.
+          pendingTextBuffer = '';
+          textBufferFlushed = true;
+          const cleaned = stripStrayPrefixBeforeFallback(accumulatedText);
+          if (cleaned) {
+            const addition = `\n${notice}`;
+            accumulatedText = `${cleaned}${addition}`;
+            emit({ event: 'text', data: { delta: addition } });
+          } else {
+            accumulatedText = notice;
+            emit({ event: 'text', data: { delta: notice } });
+          }
+        } else {
+          flushPendingText();
+        }
+      } else {
+        flushPendingText();
       }
-      if (!hasSafeCartItemWithinLimit) {
-        const notice = buildNoSafeOptionNotice(profile.city, activePriceLimit);
-        const addition = accumulatedText.trim() ? `\n${notice}` : notice;
-        accumulatedText += addition;
-        emit({ event: 'text', data: { delta: addition } });
-      }
+    } else {
+      flushPendingText();
     }
 
     currentStage = 'save';

@@ -5,9 +5,11 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Receipt,
   RefreshCw,
   Send,
   ShoppingBag,
+  UtensilsCrossed,
   Wrench,
   XCircle,
 } from 'lucide-react';
@@ -50,6 +52,21 @@ const EMPTY_CART: CartView = {
   total: 0,
 };
 
+const EXAMPLE_PROMPTS = [
+  'Something spicy under ₹300',
+  'A light vegetarian lunch',
+  'Order something with paneer',
+  'A dessert under ₹200',
+] as const;
+
+const ORDER_PROGRESS_STEPS: ReadonlyArray<{ status: OrderStatus; label: string }> = [
+  { status: 'PLACED', label: 'Placed' },
+  { status: 'ACCEPTED', label: 'Accepted' },
+  { status: 'PREPARING', label: 'Preparing' },
+  { status: 'OUT_FOR_DELIVERY', label: 'On the way' },
+  { status: 'DELIVERED', label: 'Delivered' },
+];
+
 function formatCurrency(amount: number): string {
   return `₹${Number.isFinite(amount) ? amount.toFixed(0) : '0'}`;
 }
@@ -71,16 +88,65 @@ function statusClasses(status: OrderStatus): string {
     case 'DELIVERED':
       return 'bg-emerald-50 text-emerald-800 border-emerald-200';
     case 'CANCELLED':
-      return 'bg-red-50 text-red-700 border-red-200';
+      return 'bg-red-50 text-red-800 border-red-200';
     case 'OUT_FOR_DELIVERY':
-      return 'bg-amber-50 text-amber-800 border-amber-200';
+      return 'bg-orange-50 text-orange-800 border-orange-200';
     default:
-      return 'bg-neutral-100 text-neutral-800 border-neutral-200';
+      return 'bg-white text-stone-700 border-[#e7dfd5]';
   }
 }
 
 function formatStatusLabel(status: OrderStatus): string {
-  return status.replaceAll('_', ' ');
+  if (status === 'OUT_FOR_DELIVERY') {
+    return 'On the way';
+  }
+  const lower = status.toLowerCase();
+  return lower.charAt(0).toUpperCase() + lower.slice(1);
+}
+
+function OrderProgressBar({ status }: { status: OrderStatus }) {
+  if (status === 'CANCELLED') {
+    return (
+      <div className="mt-3 flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">
+        <XCircle className="h-4 w-4 shrink-0 text-red-700" aria-hidden="true" />
+        <span>Order cancelled</span>
+      </div>
+    );
+  }
+
+  const currentIndex = ORDER_PROGRESS_STEPS.findIndex((step) => step.status === status);
+  const safeIndex = currentIndex === -1 ? 0 : currentIndex;
+
+  return (
+    <div className="mt-3" aria-label={`Order progress: ${formatStatusLabel(status)}`}>
+      <ol className="grid grid-cols-5 gap-1.5">
+        {ORDER_PROGRESS_STEPS.map((step, idx) => {
+          const isReached = idx <= safeIndex;
+          const isCurrent = idx === safeIndex;
+          return (
+            <li key={step.status} className="min-w-0">
+              <div
+                className={`h-1.5 w-full rounded-full transition-colors ${
+                  isReached ? 'bg-[#c2410c]' : 'bg-[#e7dfd5]'
+                }`}
+              />
+              <span
+                className={`mt-1.5 block text-center text-[10px] leading-tight sm:text-[11px] ${
+                  isCurrent
+                    ? 'font-semibold text-[#9a3412]'
+                    : isReached
+                      ? 'font-medium text-stone-800'
+                      : 'text-stone-500'
+                }`}
+              >
+                {step.label}
+              </span>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
 }
 
 function toDisplayMessage(message: StoredChatMessage): DisplayMessage {
@@ -103,51 +169,53 @@ function ToolTraceList({ traces }: { traces: LiveToolTrace[] }) {
   }
 
   return (
-    <div className="mb-2 border border-neutral-200 rounded-md bg-neutral-50 text-xs">
+    <div className="mb-2 overflow-hidden rounded-xl border border-[#e7dfd5] bg-[#fcf9f5] text-xs">
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
-        className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-neutral-700 hover:bg-neutral-100"
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-stone-700 transition-colors hover:bg-[#f4eee5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-orange-600"
       >
-        <span className="flex items-center gap-1.5 font-medium">
-          <Wrench className="h-3.5 w-3.5 text-neutral-500" />
-          {traces.length} tool {traces.length === 1 ? 'step' : 'steps'}
-          <span className="font-normal text-neutral-500">
+        <span className="flex min-w-0 items-center gap-1.5 font-medium">
+          <Wrench className="h-3.5 w-3.5 shrink-0 text-stone-500" aria-hidden="true" />
+          <span className="shrink-0">
+            {traces.length} tool {traces.length === 1 ? 'step' : 'steps'}
+          </span>
+          <span className="truncate font-normal text-stone-600">
             ({traces.map((t) => t.name).join(', ')})
           </span>
         </span>
         {expanded ? (
-          <ChevronDown className="h-3.5 w-3.5 text-neutral-500 shrink-0" />
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-stone-500" aria-hidden="true" />
         ) : (
-          <ChevronRight className="h-3.5 w-3.5 text-neutral-500 shrink-0" />
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-stone-500" aria-hidden="true" />
         )}
       </button>
 
       {expanded && (
-        <div className="divide-y divide-neutral-200 border-t border-neutral-200">
+        <div className="divide-y divide-[#e7dfd5] border-t border-[#e7dfd5]">
           {traces.map((trace) => (
-            <div key={trace.id} className="px-2.5 py-2 space-y-1">
+            <div key={trace.id} className="space-y-1.5 px-3 py-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-mono font-medium text-neutral-900">{trace.name}</span>
+                <span className="font-mono font-medium text-[#1f1a17]">{trace.name}</span>
                 {trace.pending ? (
-                  <span className="text-neutral-500">running…</span>
+                  <span className="text-stone-600">running…</span>
                 ) : trace.ok ? (
-                  <span className="inline-flex items-center gap-1 text-emerald-700">
-                    <CheckCircle2 className="h-3 w-3" /> ok
+                  <span className="inline-flex items-center gap-1 font-medium text-emerald-800">
+                    <CheckCircle2 className="h-3 w-3" aria-hidden="true" /> ok
                   </span>
                 ) : (
-                  <span className="inline-flex items-center gap-1 text-red-700">
-                    <XCircle className="h-3 w-3" /> error
+                  <span className="inline-flex items-center gap-1 font-medium text-red-800">
+                    <XCircle className="h-3 w-3" aria-hidden="true" /> error
                   </span>
                 )}
               </div>
               {Object.keys(trace.args ?? {}).length > 0 && (
-                <pre className="overflow-x-auto rounded bg-white p-1.5 text-[11px] text-neutral-700 border border-neutral-200">
+                <pre className="overflow-x-auto rounded-lg border border-[#e7dfd5] bg-white p-2 text-[11px] text-stone-700">
                   {formatJsonCompact(trace.args)}
                 </pre>
               )}
               {!trace.pending && trace.result !== undefined && (
-                <pre className="overflow-x-auto rounded bg-white p-1.5 text-[11px] text-neutral-600 border border-neutral-200">
+                <pre className="overflow-x-auto rounded-lg border border-[#e7dfd5] bg-white p-2 text-[11px] text-stone-700">
                   {formatJsonCompact(trace.result)}
                 </pre>
               )}
@@ -444,6 +512,13 @@ export function ChatPage() {
     void runStream(trimmed, (onEvent) => sendChatMessage(trimmed, onEvent));
   }
 
+  function handleExamplePrompt(prompt: string) {
+    if (sending) {
+      return;
+    }
+    void runStream(prompt, (onEvent) => sendChatMessage(prompt, onEvent));
+  }
+
   function handleConfirm() {
     if (!pending || sending) {
       return;
@@ -479,35 +554,56 @@ export function ChatPage() {
 
   if (loading) {
     return (
-      <div className="w-full py-12 text-center text-sm text-neutral-600">
+      <div className="w-full py-12 text-center text-sm text-stone-600">
         Loading Genie chat…
       </div>
     );
   }
 
   return (
-    <div className="grid w-full grid-cols-1 gap-6 lg:grid-cols-3">
+    <div className="grid w-full grid-cols-1 gap-4 lg:grid-cols-3 lg:gap-5">
       {/* Main chat column */}
-      <section className="flex h-[calc(100vh-140px)] min-h-[520px] flex-col rounded-lg border border-neutral-200 bg-white lg:col-span-2">
-        <div className="border-b border-neutral-200 px-4 py-3">
-          <h1 className="text-base font-semibold text-neutral-900">Twiggy Genie</h1>
-          <p className="text-xs text-neutral-500">
+      <section className="flex h-[calc(100dvh-5.5rem)] min-h-[480px] flex-col overflow-hidden rounded-2xl border border-[#e7dfd5] bg-white shadow-sm sm:h-[calc(100dvh-5.75rem)] lg:col-span-2">
+        <div className="border-b border-[#efe9e0] bg-white px-4 py-3.5 sm:px-5">
+          <h1 className="text-base font-bold tracking-tight text-[#1f1a17]">Order Chat</h1>
+          <p className="mt-0.5 text-xs text-stone-600">
             Search menus, edit your cart, update allergies, and preview orders before confirming.
           </p>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-5 sm:px-5">
           {messages.length === 0 && (
-            <div className="rounded-md border border-dashed border-neutral-300 bg-neutral-50 p-4 text-sm text-neutral-600">
-              Try asking: <span className="font-medium text-neutral-800">&ldquo;Find a spicy veg dinner under ₹400 arriving in 45 minutes&rdquo;</span>
+            <div className="mx-auto flex h-full max-w-lg flex-col items-center justify-center py-6 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-orange-50 text-[#c2410c]">
+                <UtensilsCrossed className="h-6 w-6" aria-hidden="true" />
+              </div>
+              <h2 className="mt-4 text-xl font-bold tracking-tight text-[#1f1a17]">
+                What are you craving today?
+              </h2>
+              <p className="mt-1.5 text-sm text-stone-600">
+                Tell Genie what you want to eat. We check your diet and allergy preferences automatically.
+              </p>
+              <div className="mt-6 grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {EXAMPLE_PROMPTS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    disabled={sending}
+                    onClick={() => handleExamplePrompt(prompt)}
+                    className="min-h-[44px] rounded-xl border border-[#e7dfd5] bg-[#fcf9f5] px-4 py-3 text-left text-sm font-medium text-stone-800 transition-colors hover:border-orange-300 hover:bg-orange-50 hover:text-orange-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2 disabled:opacity-50"
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
           {messages.map((msg, msgIdx) => {
             if (msg.role === 'system') {
               return (
-                <div key={msg.id} className="flex justify-center">
-                  <p className="rounded-md bg-neutral-100 px-3 py-1 text-xs text-neutral-600">
+                <div key={msg.id} className="flex justify-center py-0.5">
+                  <p className="rounded-xl border border-[#e7dfd5] bg-[#faf6f0] px-3 py-1.5 text-center text-xs font-medium text-stone-700">
                     {msg.content}
                   </p>
                 </div>
@@ -525,16 +621,16 @@ export function ChatPage() {
                 key={msg.id}
                 className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
               >
-                <div className="w-full max-w-[88%]">
+                <div className="w-full max-w-[90%] sm:max-w-[85%]">
                   {hasTools && <ToolTraceList traces={msg.tool_calls} />}
                   {(hasContent || msg.isError || isActiveStream) && (
                     <div
                       className={
                         msg.role === 'user'
-                          ? 'ml-auto w-fit max-w-full rounded-lg bg-neutral-900 px-3.5 py-2 text-sm text-white whitespace-pre-wrap'
+                          ? 'ml-auto w-fit max-w-full whitespace-pre-wrap rounded-2xl rounded-br-sm bg-[#c2410c] px-4 py-2.5 text-sm leading-relaxed text-white shadow-xs'
                           : msg.isError
-                            ? 'rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-800 whitespace-pre-wrap'
-                            : 'rounded-lg border border-neutral-200 bg-neutral-50 px-3.5 py-2.5 text-sm text-neutral-900 whitespace-pre-wrap'
+                            ? 'whitespace-pre-wrap rounded-2xl rounded-bl-sm border border-red-200 bg-red-50 px-4 py-3 text-sm leading-relaxed text-red-800'
+                            : 'whitespace-pre-wrap rounded-2xl rounded-bl-sm border border-[#e7dfd5] bg-[#fcf9f5] px-4 py-3 text-sm leading-relaxed text-[#1f1a17]'
                       }
                     >
                       {hasContent ? msg.content : statusLabel}
@@ -546,44 +642,58 @@ export function ChatPage() {
           })}
 
           {pending && (
-            <div className="rounded-lg border border-neutral-300 bg-white p-4 shadow-xs">
-              <div className="flex items-start justify-between gap-3">
+            <div className="rounded-2xl border border-orange-200 bg-[#fffaf5] p-4 shadow-sm sm:p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <h2 className="text-sm font-semibold text-neutral-900">
-                    Order Preview — {pending.preview.restaurant_name}
+                  <p className="text-xs font-semibold uppercase tracking-wide text-[#c2410c]">
+                    Order preview
+                  </p>
+                  <h2 className="mt-0.5 text-base font-bold text-[#1f1a17]">
+                    {pending.preview.restaurant_name}
                   </h2>
-                  <p className="mt-0.5 flex items-center gap-1 text-xs text-neutral-600">
-                    <Clock className="h-3.5 w-3.5" />
-                    ETA {pending.preview.eta_minutes} min
+                  <p className="mt-1 flex items-center gap-1.5 text-xs font-medium text-stone-600 tabular-nums">
+                    <Clock className="h-3.5 w-3.5 text-stone-500" aria-hidden="true" />
+                    Estimated delivery: {pending.preview.eta_minutes} min
                   </p>
                 </div>
-                <span className="text-sm font-semibold text-neutral-900">
-                  {formatCurrency(pending.preview.total)}
-                </span>
+                <div className="rounded-xl bg-white px-3 py-1.5 text-right border border-orange-200">
+                  <span className="block text-[11px] font-medium text-stone-600">Total</span>
+                  <span className="text-lg font-bold tabular-nums text-[#1f1a17]">
+                    {formatCurrency(pending.preview.total)}
+                  </span>
+                </div>
               </div>
 
-              <ul className="mt-3 divide-y divide-neutral-100 border-y border-neutral-100 text-sm">
+              <ul className="mt-4 divide-y divide-[#efe4d8] border-y border-[#efe4d8] text-sm">
                 {pending.preview.items.map((item) => (
-                  <li key={item.dish_id} className="flex items-center justify-between py-1.5">
-                    <span className="text-neutral-800">
-                      {item.quantity} × {item.name}
+                  <li key={item.dish_id} className="flex items-center justify-between gap-3 py-2.5">
+                    <span className="text-stone-800">
+                      <span className="font-semibold tabular-nums text-[#1f1a17]">{item.quantity} ×</span>{' '}
+                      {item.name}
                     </span>
-                    <span className="text-neutral-700">{formatCurrency(item.line_total)}</span>
+                    <span className="shrink-0 font-medium tabular-nums text-stone-800">
+                      {formatCurrency(item.line_total)}
+                    </span>
                   </li>
                 ))}
               </ul>
 
+              <div className="mt-3 flex items-center justify-between text-base font-bold text-[#1f1a17]">
+                <span>Total to pay</span>
+                <span className="tabular-nums">{formatCurrency(pending.preview.total)}</span>
+              </div>
+
               {pending.requires_extra_confirmation && (
-                <div className="mt-3 flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <div className="mt-3.5 flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
                   <div className="space-y-1">
-                    <p className="font-medium">Extra confirmation required</p>
-                    <ul className="list-disc pl-4 space-y-0.5">
+                    <p className="font-semibold">Extra confirmation required</p>
+                    <ul className="list-disc space-y-0.5 pl-4">
                       {pending.extra_confirmation_reasons.map((reason, idx) => (
                         <li key={idx}>{reason}</li>
                       ))}
                     </ul>
-                    <p className="text-amber-800">
+                    <p className="text-amber-900">
                       {pending.awaiting_high_value_confirm
                         ? 'Confirm a second time below (or reply "yes") to place this high-value order.'
                         : 'A second separate confirmation will be requested before placing this order.'}
@@ -592,8 +702,8 @@ export function ChatPage() {
                 </div>
               )}
 
-              <div className="mt-3 flex items-center justify-between gap-3">
-                <p className="text-xs text-neutral-500">
+              <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-xs text-stone-600">
                   Any other message cancels this preview.
                 </p>
                 <button
@@ -602,11 +712,11 @@ export function ChatPage() {
                   onClick={handleConfirm}
                   className={
                     pending.awaiting_high_value_confirm
-                      ? 'rounded-md bg-amber-700 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-amber-800 disabled:opacity-50'
-                      : 'rounded-md bg-neutral-900 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-neutral-800 disabled:opacity-50'
+                      ? 'min-h-[44px] w-full rounded-xl bg-amber-800 px-6 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-amber-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-700 focus-visible:ring-offset-2 disabled:opacity-50 sm:w-auto'
+                      : 'min-h-[44px] w-full rounded-xl bg-[#c2410c] px-6 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#9a3412] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2 disabled:opacity-50 sm:w-auto'
                   }
                 >
-                  {pending.awaiting_high_value_confirm ? 'Confirm High-Value Order' : 'Confirm'}
+                  {pending.awaiting_high_value_confirm ? 'Confirm High-Value Order' : 'Confirm Order'}
                 </button>
               </div>
             </div>
@@ -616,117 +726,138 @@ export function ChatPage() {
         </div>
 
         {error && (
-          <div className="mx-4 mb-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+          <div className="mx-4 mb-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs text-red-800 sm:mx-5" role="alert">
             {error}
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="border-t border-neutral-200 p-3 flex gap-2">
+        <form onSubmit={handleSubmit} className="flex gap-2 border-t border-[#efe9e0] bg-white p-3 sm:p-4">
           <input
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            aria-label="Message Twiggy Genie"
             placeholder={
               pending
                 ? 'Type "yes" to confirm, or another message to edit/cancel…'
                 : 'Ask Genie for dishes, edits, or checkout…'
             }
             disabled={sending}
-            className="flex-1 rounded-md border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-900 focus:outline-none disabled:bg-neutral-100"
+            className="min-h-[44px] min-w-0 flex-1 rounded-xl border border-[#d6cbc0] bg-[#fcf9f5] px-3.5 py-2.5 text-sm text-[#1f1a17] transition-colors placeholder:text-stone-500 focus:border-[#c2410c] focus:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 disabled:bg-stone-100"
           />
           <button
             type="submit"
             disabled={sending || !input.trim()}
-            className="inline-flex items-center gap-1.5 rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-800 disabled:opacity-50"
+            className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#c2410c] px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#9a3412] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2 disabled:opacity-50 sm:px-5"
           >
-            <Send className="h-4 w-4" />
-            Send
+            <Send className="h-4 w-4" aria-hidden="true" />
+            <span>Send</span>
           </button>
         </form>
       </section>
 
-      {/* Right sidebar: Cart + Orders */}
-      <aside className="space-y-4">
-        <div className="rounded-lg border border-neutral-200 bg-white p-4">
-          <div className="flex items-center gap-2 border-b border-neutral-200 pb-2.5">
-            <ShoppingBag className="h-4 w-4 text-neutral-700" />
-            <h2 className="text-sm font-semibold text-neutral-900">Cart</h2>
-            <span className="ml-auto text-xs text-neutral-500">
+      {/* Cart + Orders: below chat on phone screens, right column on desktop */}
+      <aside className="space-y-4 lg:sticky lg:top-19 lg:max-h-[calc(100dvh-5.75rem)] lg:overflow-y-auto lg:pr-0.5">
+        <div className="rounded-2xl border border-[#e7dfd5] bg-white p-5 shadow-sm">
+          <div className="flex items-center gap-2 border-b border-[#efe9e0] pb-3">
+            <ShoppingBag className="h-4 w-4 text-[#c2410c]" aria-hidden="true" />
+            <h2 className="text-sm font-bold text-[#1f1a17]">Cart</h2>
+            <span className="ml-auto text-xs font-medium tabular-nums text-stone-600">
               {cart.item_count} {cart.item_count === 1 ? 'item' : 'items'}
             </span>
           </div>
 
           {cart.items.length === 0 ? (
-            <p className="mt-3 text-sm text-neutral-500">Your cart is empty.</p>
+            <p className="mt-3.5 text-sm text-stone-600">Your cart is empty.</p>
           ) : (
-            <div className="mt-3 space-y-2">
+            <div className="mt-3.5 space-y-2.5">
               {cart.restaurant_name && (
-                <p className="text-xs font-medium text-neutral-700">{cart.restaurant_name}</p>
+                <p className="text-xs font-semibold text-stone-800">{cart.restaurant_name}</p>
               )}
-              <ul className="divide-y divide-neutral-100 text-sm">
+              <ul className="divide-y divide-[#f2ece4] text-sm">
                 {cart.items.map((item) => (
-                  <li key={item.dish_id} className="flex items-center justify-between py-1.5">
-                    <span className="text-neutral-800">
-                      {item.quantity} × {item.name}
+                  <li key={item.dish_id} className="flex items-center justify-between gap-2 py-2">
+                    <span className="text-stone-800">
+                      <span className="font-medium tabular-nums text-[#1f1a17]">{item.quantity} ×</span>{' '}
+                      {item.name}
                     </span>
-                    <span className="text-neutral-700">{formatCurrency(item.line_total)}</span>
+                    <span className="shrink-0 tabular-nums text-stone-800">
+                      {formatCurrency(item.line_total)}
+                    </span>
                   </li>
                 ))}
               </ul>
-              <div className="flex items-center justify-between border-t border-neutral-200 pt-2 text-sm font-semibold text-neutral-900">
+              <div className="flex items-center justify-between border-t border-[#e7dfd5] pt-3 text-sm font-bold text-[#1f1a17]">
                 <span>Total</span>
-                <span>{formatCurrency(cart.total)}</span>
+                <span className="tabular-nums">{formatCurrency(cart.total)}</span>
               </div>
             </div>
           )}
         </div>
 
-        <div className="rounded-lg border border-neutral-200 bg-white p-4">
-          <div className="flex items-center justify-between border-b border-neutral-200 pb-2.5">
-            <h2 className="text-sm font-semibold text-neutral-900">Orders</h2>
+        <div className="rounded-2xl border border-[#e7dfd5] bg-white p-5 shadow-sm">
+          <div className="flex items-center justify-between border-b border-[#efe9e0] pb-3">
+            <div className="flex items-center gap-2">
+              <Receipt className="h-4 w-4 text-[#c2410c]" aria-hidden="true" />
+              <h2 className="text-sm font-bold text-[#1f1a17]">Orders</h2>
+            </div>
             <button
               type="button"
               onClick={() => void handleRefreshOrders()}
               disabled={refreshingOrders}
-              className="inline-flex items-center gap-1 text-xs text-neutral-600 hover:text-neutral-900 disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-stone-700 transition-colors hover:bg-[#faf6f0] hover:text-[#1f1a17] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-1 disabled:opacity-50"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshingOrders ? 'animate-spin' : ''}`} />
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${refreshingOrders ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
               Refresh
             </button>
           </div>
 
           {orders.length === 0 ? (
-            <p className="mt-3 text-sm text-neutral-500">No orders placed yet.</p>
+            <p className="mt-3.5 text-sm text-stone-600">No orders placed yet.</p>
           ) : (
-            <ul className="mt-3 space-y-3">
+            <ul className="mt-3.5 space-y-3">
               {orders.map((order) => {
                 const canCancel = order.status === 'PLACED' || order.status === 'ACCEPTED';
                 return (
                   <li
                     key={order.order_id}
-                    className="rounded-md border border-neutral-200 bg-neutral-50 p-3 text-sm"
+                    className="rounded-xl border border-[#e7dfd5] bg-[#fcf9f5] p-3.5 text-sm"
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <p className="font-medium text-neutral-900">{order.restaurant_name}</p>
-                        <p className="font-mono text-[11px] text-neutral-500">{order.order_id}</p>
+                      <div className="min-w-0">
+                        <p className="truncate font-semibold text-[#1f1a17]">
+                          {order.restaurant_name}
+                        </p>
+                        <p
+                          className="font-mono text-xs tabular-nums text-stone-600"
+                          title={order.order_id}
+                        >
+                          #{order.order_id.slice(0, 8)}
+                        </p>
                       </div>
                       <span
-                        className={`rounded border px-2 py-0.5 text-[11px] font-medium ${statusClasses(order.status)}`}
+                        className={`shrink-0 rounded-lg border px-2 py-0.5 text-[11px] font-semibold ${statusClasses(order.status)}`}
                       >
                         {formatStatusLabel(order.status)}
                       </span>
                     </div>
-                    <div className="mt-2 flex items-center justify-between text-xs text-neutral-600">
+
+                    <OrderProgressBar status={order.status} />
+
+                    <div className="mt-3 flex items-center justify-between text-xs font-medium text-stone-700 tabular-nums">
                       <span>{formatCurrency(order.total)}</span>
                       <span>ETA {order.eta_minutes} min</span>
                     </div>
+
                     {canCancel && (
                       <button
                         type="button"
                         disabled={cancellingId === order.order_id}
                         onClick={() => void handleCancelOrder(order.order_id)}
-                        className="mt-2 w-full rounded border border-red-200 bg-white px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                        className="mt-3 min-h-[36px] w-full rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-800 transition-colors hover:bg-red-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-1 disabled:opacity-50"
                       >
                         {cancellingId === order.order_id ? 'Cancelling…' : 'Cancel order'}
                       </button>

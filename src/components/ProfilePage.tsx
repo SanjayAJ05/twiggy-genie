@@ -112,17 +112,17 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
   }
 
   return (
-    <div className="w-full max-w-lg space-y-6">
-      <section className="rounded-lg border border-neutral-200 bg-white p-6">
-        <div className="flex items-start justify-between gap-4">
+    <div className="w-full max-w-xl space-y-6">
+      <section className="rounded-2xl border border-[#e7dfd5] bg-white p-6 shadow-sm sm:p-7">
+        <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-neutral-900">Profile</h1>
-            <p className="mt-1 text-sm text-neutral-600">{data.user.email}</p>
+            <h1 className="text-2xl font-bold tracking-tight text-[#1f1a17]">Profile</h1>
+            <p className="mt-1 text-sm text-stone-600">{data.user.email}</p>
           </div>
           <button
             type="button"
             onClick={() => void onLogout()}
-            className="rounded-md border border-neutral-300 px-3 py-1.5 text-sm font-medium text-neutral-800 hover:bg-neutral-50"
+            className="rounded-xl border border-[#d6cbc0] bg-white px-3.5 py-2 text-sm font-medium text-stone-800 transition-colors hover:bg-[#fcf9f5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2"
           >
             Log out
           </button>
@@ -131,14 +131,14 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
         <form className="mt-6 space-y-4" onSubmit={handleSave}>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
-              <label htmlFor="profile-city" className="block text-sm font-medium text-neutral-800">
+              <label htmlFor="profile-city" className="block text-sm font-medium text-stone-800">
                 City
               </label>
               <select
                 id="profile-city"
                 value={city}
                 onChange={(e) => setCity(e.target.value)}
-                className="mt-1 w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-neutral-900 focus:outline-none"
+                className="mt-1.5 w-full rounded-xl border border-[#d6cbc0] bg-[#fcf9f5] px-3.5 py-2.5 text-sm text-[#1f1a17] transition-colors focus:border-[#c2410c] focus:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-600"
               >
                 {CITIES.map((item) => (
                   <option key={item} value={item}>
@@ -149,14 +149,14 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
             </div>
 
             <div>
-              <label htmlFor="profile-diet" className="block text-sm font-medium text-neutral-800">
+              <label htmlFor="profile-diet" className="block text-sm font-medium text-stone-800">
                 Diet
               </label>
               <select
                 id="profile-diet"
                 value={diet}
                 onChange={(e) => setDiet(e.target.value)}
-                className="mt-1 w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 focus:border-neutral-900 focus:outline-none"
+                className="mt-1.5 w-full rounded-xl border border-[#d6cbc0] bg-[#fcf9f5] px-3.5 py-2.5 text-sm text-[#1f1a17] transition-colors focus:border-[#c2410c] focus:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-600"
               >
                 {DIETS.map((item) => (
                   <option key={item} value={item}>
@@ -168,7 +168,7 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
           </div>
 
           <div>
-            <label htmlFor="profile-address" className="block text-sm font-medium text-neutral-800">
+            <label htmlFor="profile-address" className="block text-sm font-medium text-stone-800">
               Address
             </label>
             <input
@@ -176,13 +176,13 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
               type="text"
               value={address}
               onChange={(e) => setAddress(e.target.value)}
-              className="mt-1 w-full rounded-md border border-neutral-300 px-3 py-2 text-sm text-neutral-900 focus:border-neutral-900 focus:outline-none"
+              className="mt-1.5 w-full rounded-xl border border-[#d6cbc0] bg-[#fcf9f5] px-3.5 py-2.5 text-sm text-[#1f1a17] transition-colors focus:border-[#c2410c] focus:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-600"
             />
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div>
-              <label htmlFor="profile-budget" className="block text-sm font-medium text-neutral-800">
+              <label htmlFor="profile-budget" className="block text-sm font-medium text-stone-800">
                 Budget
               </label>
               <input
@@ -193,12 +193,12 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
                 required
                 value={budget}
                 onChange={(e) => setBudget(e.target.value)}
-                className="mt-1 w-full rounded-md border border-neutral-300 px-3 py-2 text-sm text-neutral-900 focus:border-neutral-900 focus:outline-none"
+                className="mt-1.5 w-full rounded-xl border border-[#d6cbc0] bg-[#fcf9f5] px-3.5 py-2.5 text-sm tabular-nums text-[#1f1a17] transition-colors focus:border-[#c2410c] focus:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-600"
               />
             </div>
 
             <div>
-              <label htmlFor="profile-lat" className="block text-sm font-medium text-neutral-800">
+              <label htmlFor="profile-lat" className="block text-sm font-medium text-stone-800">
                 Latitude (optional)
               </label>
               <input
@@ -207,12 +207,12 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
                 inputMode="decimal"
                 value={lat}
                 onChange={(e) => setLat(e.target.value)}
-                className="mt-1 w-full rounded-md border border-neutral-300 px-3 py-2 text-sm text-neutral-900 focus:border-neutral-900 focus:outline-none"
+                className="mt-1.5 w-full rounded-xl border border-[#d6cbc0] bg-[#fcf9f5] px-3.5 py-2.5 text-sm tabular-nums text-[#1f1a17] transition-colors focus:border-[#c2410c] focus:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-600"
               />
             </div>
 
             <div>
-              <label htmlFor="profile-lng" className="block text-sm font-medium text-neutral-800">
+              <label htmlFor="profile-lng" className="block text-sm font-medium text-stone-800">
                 Longitude (optional)
               </label>
               <input
@@ -221,38 +221,45 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
                 inputMode="decimal"
                 value={lng}
                 onChange={(e) => setLng(e.target.value)}
-                className="mt-1 w-full rounded-md border border-neutral-300 px-3 py-2 text-sm text-neutral-900 focus:border-neutral-900 focus:outline-none"
+                className="mt-1.5 w-full rounded-xl border border-[#d6cbc0] bg-[#fcf9f5] px-3.5 py-2.5 text-sm tabular-nums text-[#1f1a17] transition-colors focus:border-[#c2410c] focus:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-600"
               />
             </div>
           </div>
 
           <fieldset>
-            <legend className="block text-sm font-medium text-neutral-800">Allergens</legend>
+            <legend className="block text-sm font-medium text-stone-800">Allergens</legend>
             <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
-              {ALLERGENS.map((item) => (
-                <label
-                  key={item}
-                  className="flex items-center gap-2 rounded-md border border-neutral-200 px-3 py-1.5 text-sm text-neutral-800"
-                >
-                  <input
-                    type="checkbox"
-                    checked={allergens.includes(item)}
-                    onChange={() => toggleAllergen(item)}
-                    className="h-4 w-4 rounded border-neutral-300 text-neutral-900"
-                  />
-                  <span>{item}</span>
-                </label>
-              ))}
+              {ALLERGENS.map((item) => {
+                const checked = allergens.includes(item);
+                return (
+                  <label
+                    key={item}
+                    className={`flex cursor-pointer items-center gap-2.5 rounded-xl border px-3 py-2 text-sm transition-colors ${
+                      checked
+                        ? 'border-orange-300 bg-orange-50 text-orange-900'
+                        : 'border-[#e7dfd5] bg-[#fcf9f5] text-stone-800 hover:bg-stone-100'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleAllergen(item)}
+                      className="h-4 w-4 rounded border-[#d6cbc0] accent-[#c2410c] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-1"
+                    />
+                    <span>{item}</span>
+                  </label>
+                );
+              })}
             </div>
           </fieldset>
 
           {saveError && (
-            <p className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
+            <p className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-800" role="alert">
               {saveError}
             </p>
           )}
           {saveMessage && (
-            <p className="rounded-md bg-emerald-50 px-3 py-2 text-sm text-emerald-800" role="status">
+            <p className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm text-emerald-800" role="status">
               {saveMessage}
             </p>
           )}
@@ -260,51 +267,51 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
           <button
             type="submit"
             disabled={saving}
-            className="w-full rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-800 disabled:opacity-50"
+            className="min-h-[44px] w-full rounded-xl bg-[#c2410c] px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#9a3412] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2 disabled:opacity-50"
           >
             {saving ? 'Saving...' : 'Save profile'}
           </button>
         </form>
       </section>
 
-      <section className="rounded-lg border border-neutral-200 bg-white p-6">
-        <h2 className="text-lg font-semibold text-neutral-900">MCP Token</h2>
-        <p className="mt-1 text-sm text-neutral-600">
-          Create a personal bearer token for <code className="font-mono text-xs">/mcp</code>. It is shown only once.
+      <section className="rounded-2xl border border-[#e7dfd5] bg-white p-6 shadow-sm sm:p-7">
+        <h2 className="text-lg font-semibold text-[#1f1a17]">MCP Token</h2>
+        <p className="mt-1 text-sm text-stone-600">
+          Create a personal bearer token for <code className="rounded bg-[#faf6f0] px-1.5 py-0.5 font-mono text-xs text-stone-800">/mcp</code>. It is shown only once.
         </p>
 
         <button
           type="button"
           onClick={() => void handleCreateToken()}
           disabled={creatingToken}
-          className="mt-4 rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-800 disabled:opacity-50"
+          className="mt-4 min-h-[42px] rounded-xl bg-[#c2410c] px-5 py-2 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#9a3412] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2 disabled:opacity-50"
         >
           {creatingToken ? 'Creating token...' : 'Create MCP token'}
         </button>
 
         {tokenError && (
-          <p className="mt-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">
+          <p className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-800" role="alert">
             {tokenError}
           </p>
         )}
 
         {createdToken && (
-          <div className="mt-4 rounded-md border border-amber-300 bg-amber-50 p-3">
-            <p className="text-xs font-medium text-amber-900">
+          <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4">
+            <p className="text-xs font-semibold text-amber-900">
               Copy this token now. You will not be able to see it again.
             </p>
-            <div className="mt-2 flex items-center gap-2">
+            <div className="mt-2.5 flex flex-wrap items-center gap-2 sm:flex-nowrap">
               <input
                 type="text"
                 readOnly
                 value={createdToken.token}
                 aria-label="New MCP token"
-                className="w-full rounded border border-amber-300 bg-white px-2.5 py-1.5 font-mono text-xs text-neutral-900"
+                className="min-w-0 flex-1 rounded-lg border border-amber-300 bg-white px-3 py-2 font-mono text-xs text-[#1f1a17] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600"
               />
               <button
                 type="button"
                 onClick={() => void handleCopyToken()}
-                className="shrink-0 rounded border border-amber-400 bg-white px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                className="shrink-0 rounded-lg border border-amber-400 bg-white px-3 py-2 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-1"
               >
                 {copied ? 'Copied' : 'Copy'}
               </button>
@@ -314,7 +321,7 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
                   setCreatedToken(null);
                   setCopied(false);
                 }}
-                className="shrink-0 rounded px-2 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                className="shrink-0 rounded-lg px-2.5 py-2 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-1"
               >
                 Hide
               </button>

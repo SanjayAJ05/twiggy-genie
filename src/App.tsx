@@ -68,37 +68,49 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-neutral-50 text-neutral-900">
-      <header className="border-b border-neutral-200 bg-white">
-        <div className={`mx-auto flex items-center justify-between px-4 py-3 ${route === '/chat' ? 'max-w-6xl' : 'max-w-3xl'}`}>
+    <div className="min-h-dvh bg-[#faf6f0] text-[#1f1a17]">
+      <header className="sticky top-0 z-20 border-b border-[#e7dfd5] bg-white/95 backdrop-blur-sm">
+        <div
+          className={`mx-auto flex h-15 items-center justify-between gap-4 px-4 sm:px-6 ${
+            route === '/chat' ? 'max-w-7xl' : 'max-w-4xl'
+          }`}
+        >
           <button
             type="button"
             onClick={() => navigate('/')}
-            className="text-base font-semibold tracking-tight text-neutral-900"
+            className="whitespace-nowrap shrink-0 rounded-lg px-1.5 py-1 text-lg font-bold tracking-tight text-[#1f1a17] transition-colors hover:text-[#c2410c] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2"
           >
-            Twiggy Genie
+            Twiggy <span className="text-[#c2410c]">Genie</span>
           </button>
-          <nav className="flex items-center gap-4 text-sm">
+          <nav className="flex items-center gap-1.5 text-sm sm:gap-2" aria-label="Primary">
             {session ? (
               <>
                 <button
                   type="button"
                   onClick={() => navigate('/chat')}
-                  className={route === '/chat' ? 'font-medium text-neutral-900' : 'text-neutral-700 hover:text-neutral-900'}
+                  className={`whitespace-nowrap shrink-0 rounded-lg px-3 py-1.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2 ${
+                    route === '/chat'
+                      ? 'bg-orange-50 text-orange-800'
+                      : 'text-stone-700 hover:bg-stone-100 hover:text-stone-900'
+                  }`}
                 >
                   Chat
                 </button>
                 <button
                   type="button"
                   onClick={() => navigate('/profile')}
-                  className={route === '/profile' ? 'font-medium text-neutral-900' : 'text-neutral-700 hover:text-neutral-900'}
+                  className={`whitespace-nowrap shrink-0 rounded-lg px-3 py-1.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2 ${
+                    route === '/profile'
+                      ? 'bg-orange-50 text-orange-800'
+                      : 'text-stone-700 hover:bg-stone-100 hover:text-stone-900'
+                  }`}
                 >
                   Profile
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleLogout()}
-                  className="text-neutral-700 hover:text-neutral-900"
+                  className="whitespace-nowrap shrink-0 rounded-lg px-3 py-1.5 font-medium text-stone-700 transition-colors hover:bg-stone-100 hover:text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2"
                 >
                   Log out
                 </button>
@@ -108,14 +120,14 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => navigate('/login')}
-                  className="text-neutral-700 hover:text-neutral-900"
+                  className="whitespace-nowrap shrink-0 rounded-lg px-3 py-1.5 font-medium text-stone-700 transition-colors hover:bg-stone-100 hover:text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2"
                 >
                   Log in
                 </button>
                 <button
                   type="button"
                   onClick={() => navigate('/signup')}
-                  className="rounded-md bg-neutral-900 px-3 py-1.5 text-white hover:bg-neutral-800"
+                  className="whitespace-nowrap shrink-0 rounded-xl bg-[#c2410c] px-4 py-1.5 font-semibold text-white shadow-xs transition-colors hover:bg-[#9a3412] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2"
                 >
                   Sign up
                 </button>
@@ -126,8 +138,10 @@ export default function App() {
       </header>
 
       <main
-        className={`mx-auto flex min-h-[calc(100vh-57px)] px-4 ${
-          route === '/chat' ? 'max-w-6xl items-start py-6' : 'max-w-3xl items-center justify-center py-10'
+        className={`mx-auto flex min-h-[calc(100dvh-61px)] px-3 sm:px-6 ${
+          route === '/chat'
+            ? 'max-w-7xl items-start py-3 sm:py-4'
+            : 'max-w-4xl items-center justify-center py-10 sm:py-14'
         }`}
       >
         {route === '/signup' && (
@@ -154,7 +168,7 @@ export default function App() {
 
         {route === '/profile' && (
           checkingAuth ? (
-            <p className="text-sm text-neutral-600">Loading...</p>
+            <p className="text-sm text-stone-600">Loading...</p>
           ) : session ? (
             <ProfilePage
               data={session}
@@ -175,40 +189,45 @@ export default function App() {
 
         {route === '/chat' && (
           checkingAuth ? (
-            <p className="w-full text-center text-sm text-neutral-600">Loading...</p>
+            <p className="w-full py-12 text-center text-sm text-stone-600">Loading...</p>
           ) : session ? (
             <ChatPage />
           ) : (
-            <AuthForm
-              mode="login"
-              onNavigate={navigate}
-              onSuccess={(data) => {
-                setSession(data);
-                navigate('/chat');
-              }}
-            />
+            <div className="flex w-full justify-center py-8">
+              <AuthForm
+                mode="login"
+                onNavigate={navigate}
+                onSuccess={(data) => {
+                  setSession(data);
+                  navigate('/chat');
+                }}
+              />
+            </div>
           )
         )}
 
         {route === '/' && (
-          <section className="text-center">
-            <h1 className="text-4xl font-semibold tracking-tight text-neutral-900">
-              Twiggy Genie
+          <section className="w-full max-w-md rounded-2xl border border-[#e7dfd5] bg-white p-8 text-center shadow-sm sm:p-10">
+            <h1 className="text-3xl font-bold tracking-tight text-[#1f1a17] sm:text-4xl">
+              Twiggy <span className="text-[#c2410c]">Genie</span>
             </h1>
-            <div className="mt-6 flex items-center justify-center gap-3">
+            <p className="mt-3 text-sm leading-relaxed text-stone-600 sm:text-base">
+              Order food safely through chat, with your diet and allergy rules enforced automatically.
+            </p>
+            <div className="mt-7 flex flex-col justify-center gap-3 sm:flex-row">
               {session ? (
                 <>
                   <button
                     type="button"
                     onClick={() => navigate('/chat')}
-                    className="rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-800"
+                    className="min-h-[44px] rounded-xl bg-[#c2410c] px-6 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#9a3412] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2"
                   >
                     Open chat
                   </button>
                   <button
                     type="button"
                     onClick={() => navigate('/profile')}
-                    className="rounded-md border border-neutral-300 bg-white px-4 py-2 text-sm font-medium text-neutral-900 hover:bg-neutral-50"
+                    className="min-h-[44px] rounded-xl border border-[#d6cbc0] bg-white px-6 py-2.5 text-sm font-semibold text-stone-800 transition-colors hover:bg-[#fcf9f5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2"
                   >
                     Profile
                   </button>
@@ -218,14 +237,14 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => navigate('/signup')}
-                    className="rounded-md bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-800"
+                    className="min-h-[44px] rounded-xl bg-[#c2410c] px-6 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#9a3412] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2"
                   >
                     Sign up
                   </button>
                   <button
                     type="button"
                     onClick={() => navigate('/login')}
-                    className="rounded-md border border-neutral-300 bg-white px-4 py-2 text-sm font-medium text-neutral-900 hover:bg-neutral-50"
+                    className="min-h-[44px] rounded-xl border border-[#d6cbc0] bg-white px-6 py-2.5 text-sm font-semibold text-stone-800 transition-colors hover:bg-[#fcf9f5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2"
                   >
                     Log in
                   </button>

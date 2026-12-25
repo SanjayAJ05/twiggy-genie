@@ -1,1 +1,18 @@
 @import "tailwindcss";
+
+@layer base {
+  html,
+  body {
+    background-color: #faf6f0;
+    color: #1f1a17;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    outline-color: #c2410c;
+  }
+}

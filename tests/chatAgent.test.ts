@@ -3,7 +3,9 @@ import { describe, it } from 'node:test';
 import {
   addAllergiesForUser,
   buildNoSafeOptionNotice,
+  buildPastOrderSummary,
   buildSystemPrompt,
+  computePastOrderPreferences,
   confirmPendingOrder,
   consumeInteractionStream,
   diagnoseGeminiModel,
@@ -18,6 +20,7 @@ import {
   isChooseBestOptionRequest,
   isFallbackEligibleError,
   isPotentialStrayPrefix,
+  isReorderRequest,
   MAX_RETRY_AFTER_MS,
   MAX_TOOL_STEPS,
   parsePriceLimitDirective,
@@ -2427,5 +2430,355 @@ describe('Genie chat agent', () => {
     });
     assert.deepEqual(singleSleeps, [4000]);
     assert.equal(singleCalls, 2);
+  });
+
+  it('reorders the most often ordered non-cancelled dish ("my usual") and "same as last time" with preview only', async () => {
+    assert.equal(isReorderRequest('order my usual'), 'usual');
+    assert.equal(isReorderRequest('the usual please'), 'usual');
+    assert.equal(isReorderRequest('reorder'), 'usual');
+    assert.equal(isReorderRequest('same as last time'), 'last');
+    assert.equal(isReorderRequest("don't reorder"), null);
+    assert.equal(isReorderRequest('something spicy under 300'), null);
+
+    const { pool, state } = createFakeDb();
+    // Add 4 different dishes so we also verify the top-3 cap.
+    state.dishes.set('D4', {
+      id: 'D4',
+      restaurant_id: 'R1',
+      name: 'Plain Idli',
+      veg_type: 'veg',
+      jain_friendly: true,
+      spice_level: 1,
+      allergens: [],
+      price: 120,
+      prep_minutes: 10,
+      rating: 4.3,
+    });
+    state.dishes.set('D5', {
+      id: 'D5',
+      restaurant_id: 'R1',
+      name: 'Upma Bowl',
+      veg_type: 'veg',
+      jain_friendly: true,
+      spice_level: 1,
+      allergens: [],
+      price: 110,
+      prep_minutes: 10,
+      rating: 4.1,
+    });
+
+    const addOrder = (
+      id: string,
+      dishId: string,
+      dishName: string,
+      quantity: number,
+      price: number,
+      placedAtIso: string,
+      cancelledAtIso: string | null = null,
+    ) => {
+      state.orders.set(id, {
+        id,
+        user_id: 'u1',
+        restaurant_id: 'R1',
+        restaurant_name: 'Green Bowl',
+        confirmation_id: `conf-${id}`,
+        items: [{ dish_id: dishId, name: dishName, quantity, unit_price: price, line_total: price * quantity, prep_minutes: 15 }],
+        total: price * quantity,
+        eta_minutes: 20,
+        placed_at: new Date(placedAtIso),
+        cancelled_at: cancelledAtIso ? new Date(cancelledAtIso) : null,
+      });
+    };
+
+    // Cancelled orders must be ignored even if ordered most often.
+    addOrder('o-c1', 'D5', 'Upma Bowl', 1, 110, '2026-01-01T09:55:00Z', '2026-01-01T09:56:00Z');
+    addOrder('o-c2', 'D5', 'Upma Bowl', 1, 110, '2026-01-01T09:50:00Z', '2026-01-01T09:51:00Z');
+    addOrder('o-c3', 'D5', 'Upma Bowl', 1, 110, '2026-01-01T09:45:00Z', '2026-01-01T09:46:00Z');
+    // D1 ordered 3 times (most frequent non-cancelled); D4 ordered once MOST recently; D2 ordered once older.
+    addOrder('o1', 'D1', 'Masala Dosa', 1, 200, '2025-12-28T10:00:00Z');
+    addOrder('o2', 'D1', 'Masala Dosa', 1, 200, '2025-12-29T10:00:00Z');
+    addOrder('o3', 'D1', 'Masala Dosa', 2, 200, '2025-12-30T10:00:00Z');
+    addOrder('o4', 'D2', 'Royal Vegan Thali', 1, 800, '2025-12-27T10:00:00Z');
+    addOrder('o5', 'D4', 'Plain Idli', 1, 120, '2026-01-01T09:00:00Z');
+
+    // Verify top-3 cap and cancelled-order exclusion directly.
+    const prefs = computePastOrderPreferences(
+      [...state.orders.values()].map((o) => ({
+        order_id: o.id,
+        status: o.cancelled_at ? 'CANCELLED' : 'DELIVERED',
+        restaurant_id: o.restaurant_id,
+        restaurant_name: o.restaurant_name,
+        items: o.items as Array<{
+          dish_id: string;
+          name: string;
+          quantity: number;
+          unit_price: number;
+          line_total: number;
+          prep_minutes: number;
+        }>,
+        total: o.total,
+        eta_minutes: o.eta_minutes,
+        placed_at: o.placed_at.toISOString(),
+        cancelled_at: o.cancelled_at ? o.cancelled_at.toISOString() : null,
+        elapsed_seconds: 1000,
+      })),
+    );
+    assert.equal(prefs.topDishes.length, 3);
+    assert.equal(prefs.topDishes[0]?.dish_id, 'D1');
+    assert.equal(prefs.topDishes[0]?.order_count, 3);
+    assert.equal(prefs.topDishes[0]?.last_quantity, 2);
+    assert.equal(prefs.lastOrderDish?.dish_id, 'D4');
+    assert.ok(!prefs.topDishes.some((d) => d.dish_id === 'D5'));
+    const summary = buildPastOrderSummary(prefs.topDishes) ?? '';
+    assert.match(summary, /Masala Dosa/);
+    assert.match(summary, /do NOT use these to choose food for other requests/i);
+    assert.doesNotMatch(summary, /Upma Bowl/);
+
+    // Turn 1: "order my usual" with a lazy model -> server adds D1 (qty 2), calls preview_order, never places order.
+    let capturedPrompt = '';
+    const eventsUsual: ChatStreamEvent[] = [];
+    const { adapter: lazyUsual } = createScriptedModel([
+      (req) => {
+        capturedPrompt = req.systemInstruction;
+        req.onTextDelta('Sure, what would you like?');
+        return {
+          text: 'Sure, what would you like?',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        };
+      },
+    ]);
+    await runChatTurn(pool, 'u1', 'order my usual', (e) => eventsUsual.push(e), {
+      model: lazyUsual,
+      now: new Date('2026-01-01T10:00:00Z'),
+    });
+
+    assert.match(capturedPrompt, /Masala Dosa/);
+    assert.match(capturedPrompt, /Do not use past orders to choose food for other requests/i);
+    assert.equal(state.cartItems.get('u1:D1')?.quantity, 2);
+    assert.ok(state.pendingConfirmations.get('u1'));
+    assert.equal(state.orders.size, 8); // no new order created before "yes"
+    const usualText = eventsUsual
+      .filter((e) => e.event === 'text')
+      .map((e) => e.data.delta)
+      .join('');
+    assert.match(usualText, /your usual.*2x Masala Dosa/i);
+    assert.match(usualText, /reply "yes"/i);
+
+    // Turn 2: "same as last time" -> adds D4 (most recent non-cancelled order), previews it, never places order.
+    state.cartItems.clear();
+    state.pendingConfirmations.clear();
+    const eventsLast: ChatStreamEvent[] = [];
+    const { adapter: lazyLast } = createScriptedModel([
+      (req) => {
+        req.onTextDelta('What can I get you?');
+        return {
+          text: 'What can I get you?',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        };
+      },
+    ]);
+    await runChatTurn(pool, 'u1', 'same as last time', (e) => eventsLast.push(e), {
+      model: lazyLast,
+      now: new Date('2026-01-01T10:01:00Z'),
+    });
+
+    assert.equal(state.cartItems.get('u1:D4')?.quantity, 1);
+    assert.ok(state.pendingConfirmations.get('u1'));
+    assert.equal(state.orders.size, 8);
+    const lastText = eventsLast
+      .filter((e) => e.event === 'text')
+      .map((e) => e.data.delta)
+      .join('');
+    assert.match(lastText, /same as last time.*1x Plain Idli/i);
+  });
+
+  it('does not add an unsafe past dish (allergy or closed restaurant), explains why, and offers safe alternatives', async () => {
+    // 1) Past dish D3 (Paneer Curry, dairy) is now unsafe for dairy-allergic user u1.
+    {
+      const { pool, state } = createFakeDb();
+      state.orders.set('o-dairy', {
+        id: 'o-dairy',
+        user_id: 'u1',
+        restaurant_id: 'R1',
+        restaurant_name: 'Green Bowl',
+        confirmation_id: 'c-dairy',
+        items: [{ dish_id: 'D3', name: 'Paneer Curry', quantity: 1, unit_price: 250, line_total: 250, prep_minutes: 20 }],
+        total: 250,
+        eta_minutes: 25,
+        placed_at: new Date('2025-12-30T10:00:00Z'),
+        cancelled_at: null,
+      });
+
+      const events: ChatStreamEvent[] = [];
+      const { adapter } = createScriptedModel([
+        (req) => {
+          req.onTextDelta('Okay.');
+          return {
+            text: 'Okay.',
+            steps: [],
+            functionCalls: [],
+            usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+          };
+        },
+      ]);
+      await runChatTurn(pool, 'u1', 'reorder', (e) => events.push(e), {
+        model: adapter,
+        now: new Date('2026-01-01T10:00:00Z'),
+      });
+
+      assert.equal(state.cartItems.size, 0);
+      assert.equal(state.pendingConfirmations.get('u1'), undefined);
+      assert.equal(state.orders.size, 1);
+      const text = events
+        .filter((e) => e.event === 'text')
+        .map((e) => e.data.delta)
+        .join('');
+      assert.match(text, /could not add your past order.*Paneer Curry/i);
+      assert.match(text, /dairy/i);
+      assert.match(text, /safe alternatives/i);
+      assert.match(text, /Masala Dosa|Royal Vegan Thali/i);
+    }
+
+    // 2) Past order from a closed restaurant in another city is also refused.
+    {
+      const { pool, state } = createFakeDb();
+      state.restaurants.set('R2', {
+        id: 'R2',
+        name: 'Pune Kitchen',
+        city: 'Pune',
+        cuisine: 'North Indian',
+        lat: 18.52,
+        lng: 73.85,
+        rating: 4.5,
+        open_hours: '10:00-23:00',
+        is_open: false,
+        price_band: 2,
+      });
+      state.dishes.set('D9', {
+        id: 'D9',
+        restaurant_id: 'R2',
+        name: 'Dal Tadka',
+        veg_type: 'veg',
+        jain_friendly: false,
+        spice_level: 2,
+        allergens: [],
+        price: 180,
+        prep_minutes: 15,
+        rating: 4.5,
+      });
+      state.orders.set('o-other-city', {
+        id: 'o-other-city',
+        user_id: 'u1',
+        restaurant_id: 'R2',
+        restaurant_name: 'Pune Kitchen',
+        confirmation_id: 'c-other-city',
+        items: [{ dish_id: 'D9', name: 'Dal Tadka', quantity: 1, unit_price: 180, line_total: 180, prep_minutes: 15 }],
+        total: 180,
+        eta_minutes: 20,
+        placed_at: new Date('2025-12-30T10:00:00Z'),
+        cancelled_at: null,
+      });
+
+      const events: ChatStreamEvent[] = [];
+      const { adapter } = createScriptedModel([
+        (req) => {
+          req.onTextDelta('Okay.');
+          return {
+            text: 'Okay.',
+            steps: [],
+            functionCalls: [],
+            usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+          };
+        },
+      ]);
+      await runChatTurn(pool, 'u1', 'my usual', (e) => events.push(e), {
+        model: adapter,
+        now: new Date('2026-01-01T10:00:00Z'),
+      });
+
+      assert.equal(state.cartItems.size, 0);
+      assert.equal(state.pendingConfirmations.get('u1'), undefined);
+      const text = events
+        .filter((e) => e.event === 'text')
+        .map((e) => e.data.delta)
+        .join('');
+      assert.match(text, /could not add your past order.*Dal Tadka/i);
+      assert.match(text, /not accepting orders|closed|city/i);
+      assert.match(text, /safe alternatives/i);
+    }
+  });
+
+  it('handles no past orders and never leaks another user orders', async () => {
+    const { pool, state } = createFakeDb();
+    state.profiles.set('u2', {
+      user_id: 'u2',
+      city: 'Bengaluru',
+      address: 'Koramangala',
+      lat: 12.93,
+      lng: 77.62,
+      diet: 'veg',
+      allergens: [],
+      budget: 1000,
+    });
+    // Only u2 has past orders; u1 has zero non-cancelled orders.
+    state.orders.set('u2-order-1', {
+      id: 'u2-order-1',
+      user_id: 'u2',
+      restaurant_id: 'R1',
+      restaurant_name: 'Green Bowl',
+      confirmation_id: 'c-u2',
+      items: [{ dish_id: 'D2', name: 'Royal Vegan Thali', quantity: 1, unit_price: 800, line_total: 800, prep_minutes: 25 }],
+      total: 800,
+      eta_minutes: 30,
+      placed_at: new Date('2025-12-30T10:00:00Z'),
+      cancelled_at: null,
+    });
+    state.orders.set('u1-cancelled', {
+      id: 'u1-cancelled',
+      user_id: 'u1',
+      restaurant_id: 'R1',
+      restaurant_name: 'Green Bowl',
+      confirmation_id: 'c-u1-cancel',
+      items: [{ dish_id: 'D1', name: 'Masala Dosa', quantity: 1, unit_price: 200, line_total: 200, prep_minutes: 15 }],
+      total: 200,
+      eta_minutes: 20,
+      placed_at: new Date('2025-12-31T10:00:00Z'),
+      cancelled_at: new Date('2025-12-31T10:02:00Z'),
+    });
+
+    let u1SystemPrompt = '';
+    const events: ChatStreamEvent[] = [];
+    const { adapter } = createScriptedModel([
+      (req) => {
+        u1SystemPrompt = req.systemInstruction;
+        req.onTextDelta('Let me check.');
+        return {
+          text: 'Let me check.',
+          steps: [],
+          functionCalls: [],
+          usage: { inputTokens: 2, outputTokens: 2, totalTokens: 4 },
+        };
+      },
+    ]);
+
+    await runChatTurn(pool, 'u1', 'my usual', (e) => events.push(e), {
+      model: adapter,
+      now: new Date('2026-01-01T10:00:00Z'),
+    });
+
+    assert.doesNotMatch(u1SystemPrompt, /Royal Vegan Thali/);
+    assert.doesNotMatch(u1SystemPrompt, /Masala Dosa/);
+    assert.equal(state.cartItems.size, 0);
+    assert.equal(state.pendingConfirmations.get('u1'), undefined);
+    const text = events
+      .filter((e) => e.event === 'text')
+      .map((e) => e.data.delta)
+      .join('');
+    assert.match(text, /don't have any past orders/i);
+    assert.match(text, /what would you like/i);
   });
 });

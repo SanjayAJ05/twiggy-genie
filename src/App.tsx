@@ -78,9 +78,12 @@ export default function App() {
           <button
             type="button"
             onClick={() => navigate('/')}
-            className="whitespace-nowrap shrink-0 rounded-lg px-1.5 py-1 text-lg font-bold tracking-tight text-[#1f1a17] transition-colors hover:text-[#c2410c] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2"
+            className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-1.5 py-1 text-lg font-bold tracking-tight text-[#1f1a17] transition-colors hover:text-[#c2410c] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2"
           >
-            Twiggy <span className="text-[#c2410c]">Genie</span>
+            <img src="/favicon.svg" alt="" className="h-7 w-7 rounded-lg" />
+            <span>
+              Twiggy <span className="text-[#c2410c]">Genie</span>
+            </span>
           </button>
           <nav className="flex items-center gap-1.5 text-sm sm:gap-2" aria-label="Primary">
             {session ? (
@@ -208,8 +211,11 @@ export default function App() {
 
         {route === '/' && (
           <section className="w-full max-w-md rounded-2xl border border-[#e7dfd5] bg-white p-8 text-center shadow-sm sm:p-10">
-            <h1 className="text-3xl font-bold tracking-tight text-[#1f1a17] sm:text-4xl">
-              Twiggy <span className="text-[#c2410c]">Genie</span>
+            <h1 className="inline-flex items-center justify-center gap-3 text-3xl font-bold tracking-tight text-[#1f1a17] sm:text-4xl">
+              <img src="/favicon.svg" alt="" className="h-10 w-10 rounded-xl shadow-xs sm:h-11 sm:w-11" />
+              <span>
+                Twiggy <span className="text-[#c2410c]">Genie</span>
+              </span>
             </h1>
             <p className="mt-3 text-sm leading-relaxed text-stone-600 sm:text-base">
               Order food safely through chat, with your diet and allergy rules enforced automatically.

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Twiggy Genie">
+  <rect width="64" height="64" rx="16" fill="#c2410c" />
+  <path
+    d="M50.5 22 C54 19.2 52.5 15.2 48.5 13.8"
+    fill="none"
+    stroke="#ffffff"
+    stroke-width="2.6"
+    stroke-linecap="round"
+    opacity="0.92"
+  />
+  <path
+    d="M20.5 31.5 C12.5 30 11 38.5 19.8 39.5"
+    fill="none"
+    stroke="#ffffff"
+    stroke-width="3.6"
+    stroke-linecap="round"
+  />
+  <path
+    d="M19 36 C19 42 24.5 45.5 31 45.5 C37 45.5 41.5 42.5 44 37.5 C46.5 32.5 49.2 27.6 53 26.5 C50 24.4 45.5 26 42 30.5 C39.8 28.4 36 27.4 31 27.4 C24.5 27.4 19 30.4 19 36 Z"
+    fill="#ffffff"
+  />
+  <path d="M24 27.6 C25.2 22.8 36.8 22.8 38 27.6 Z" fill="#ffffff" />
+  <circle cx="31" cy="20.6" r="2.7" fill="#ffffff" />
+  <path d="M23.5 49.5 H38.5 C39.2 49.5 39.4 48.6 38.9 48 L35.8 44.5 H26.2 L23.1 48 C22.6 48.6 22.8 49.5 23.5 49.5 Z" fill="#ffffff" />
+</svg>

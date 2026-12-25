@@ -181,7 +181,7 @@ export function createMcpServer(userId: string, pool: DbPool): McpServer {
     {
       title: 'Search Restaurants',
       description:
-        'Search restaurants in the user city (defaults to profile city) and return dishes that are safe for this user.',
+        'Search restaurants in the user city (defaults to profile city) and return dishes that are safe for this user. If nothing is found, search again without dish_query.',
       inputSchema: searchRestaurantsInputSchema.shape,
       outputSchema: searchRestaurantsOutputSchema,
     },
@@ -275,7 +275,7 @@ export function createMcpServer(userId: string, pool: DbPool): McpServer {
     {
       title: 'Place Order',
       description:
-        'Place an order using a valid confirmation_id from preview_order. Set confirm_high_value=true when flagged.',
+        'Place an order using a valid confirmation_id from preview_order. Only call after the user has confirmed the preview. Set confirm_high_value=true when flagged, which needs a separate yes.',
       inputSchema: placeOrderInputSchema.shape,
       outputSchema: orderOutputSchema,
     },

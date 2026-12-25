@@ -1,6 +1,6 @@
 {
   "name": "Twiggy Genie",
-  "description": "Full-stack TypeScript skeleton with Postgres health check and stateless Streamable HTTP MCP server.",
+  "description": "Order food from any AI assistant over MCP, with safety rules enforced in server code.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

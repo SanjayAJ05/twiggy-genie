@@ -51,33 +51,117 @@ export class OrderServiceError extends Error {
 }
 
 export const searchRestaurantsInputSchema = z.object({
-  city: z.string().trim().min(1).max(100).optional(),
-  cuisine: z.string().trim().min(1).max(100).optional(),
-  veg: z.boolean().optional(),
-  max_price: z.number().finite().min(0).optional(),
-  min_rating: z.number().finite().min(0).max(5).optional(),
-  max_eta_minutes: z.number().finite().min(0).optional(),
-  min_spice: z.number().int().min(0).max(5).optional(),
-  dish_query: z.string().trim().min(1).max(100).optional(),
+  city: z
+    .string()
+    .trim()
+    .min(1)
+    .max(100)
+    .optional()
+    .describe("City to search in; defaults to the user's profile city."),
+  cuisine: z
+    .string()
+    .trim()
+    .min(1)
+    .max(100)
+    .optional()
+    .describe('Restaurant cuisine filter (e.g. "South Indian", "Desserts").'),
+  veg: z
+    .boolean()
+    .optional()
+    .describe('When true, return only vegetarian dishes (can tighten, never loosen profile diet).'),
+  max_price: z
+    .number()
+    .finite()
+    .min(0)
+    .optional()
+    .describe('Maximum price per dish in rupees.'),
+  min_rating: z
+    .number()
+    .finite()
+    .min(0)
+    .max(5)
+    .optional()
+    .describe('Minimum rating between 0 and 5.'),
+  max_eta_minutes: z
+    .number()
+    .finite()
+    .min(0)
+    .optional()
+    .describe('Maximum delivery time (ETA) in minutes.'),
+  min_spice: z
+    .number()
+    .int()
+    .min(0)
+    .max(5)
+    .optional()
+    .describe('Minimum spice level (0-5); use min_spice (0-5) for spicy food.'),
+  dish_query: z
+    .string()
+    .trim()
+    .min(1)
+    .max(100)
+    .optional()
+    .describe(
+      'Matches dish NAMES only (e.g. "paneer", "dosa"), so leave it empty for general requests like "lunch" or "something nice".',
+    ),
 });
 
 export const getMenuInputSchema = z.object({
-  restaurant_id: z.string().trim().min(1).max(64),
+  restaurant_id: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .describe('ID of the restaurant whose menu to fetch.'),
 });
 
 export const addToCartInputSchema = z.object({
-  dish_id: z.string().trim().min(1).max(64),
-  quantity: z.number().int().min(0).max(MAX_ITEM_QUANTITY),
-  mode: z.enum(['add', 'set']).default('add'),
+  dish_id: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .describe('ID of the dish to add or update in the cart.'),
+  quantity: z
+    .number()
+    .int()
+    .min(0)
+    .max(MAX_ITEM_QUANTITY)
+    .describe(
+      'Quantity of the dish (0-50). With mode="set", quantity 0 removes the dish from the cart.',
+    ),
+  mode: z
+    .enum(['add', 'set'])
+    .default('add')
+    .describe(
+      'How to apply quantity: "add" increases the existing quantity (default); "set" replaces it with the exact quantity.',
+    ),
 });
 
 export const placeOrderInputSchema = z.object({
-  confirmation_id: z.string().trim().min(1).max(200),
-  confirm_high_value: z.boolean().optional(),
+  confirmation_id: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .describe(
+      'Single-use confirmation_id returned by preview_order; the user must say yes first before calling place_order.',
+    ),
+  confirm_high_value: z
+    .boolean()
+    .optional()
+    .describe(
+      'Set to true only after the user gives a separate second yes when preview_order flags requires_extra_confirmation.',
+    ),
 });
 
 export const orderIdInputSchema = z.object({
-  order_id: z.string().trim().min(1).max(64),
+  order_id: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .describe('ID of the user order to track or cancel.'),
 });
 
 export type SearchRestaurantsInput = z.infer<typeof searchRestaurantsInputSchema>;

@@ -10,11 +10,163 @@ import {
   previewOrder,
   trackOrder,
   viewCart,
+  type DbPool,
+  type OrderStatus,
+  type OrderView,
 } from './orderService.ts';
+
+export const ORDER_STREAM_POLL_MS = 3_000;
+export const ORDER_STREAM_HEARTBEAT_MS = 15_000;
+export const ORDER_STREAM_PADDING_BYTES = 2048;
 
 interface SessionUser {
   id: string;
   email: string;
+}
+
+export interface OrderStreamWriterLike {
+  setHeader(name: string, value: string): unknown;
+  flushHeaders?(): void;
+  write(chunk: string): unknown;
+  on(event: string, listener: () => void): unknown;
+  readonly writableEnded: boolean;
+}
+
+export interface OrderStreamOptions {
+  pollIntervalMs?: number;
+  heartbeatMs?: number;
+  getNow?: () => Date;
+  onError?: (error: unknown) => void;
+}
+
+export interface OrderStreamController {
+  close: () => void;
+  pollOnce: () => Promise<void>;
+}
+
+function safeWrite(
+  res: OrderStreamWriterLike,
+  chunk: string,
+  onFailure: () => void,
+): boolean {
+  if (res.writableEnded) {
+    onFailure();
+    return false;
+  }
+  try {
+    res.write(chunk);
+    return true;
+  } catch {
+    onFailure();
+    return false;
+  }
+}
+
+export function startOrderStatusStream(
+  res: OrderStreamWriterLike,
+  pool: DbPool,
+  userId: string,
+  options?: OrderStreamOptions,
+): OrderStreamController {
+  const pollIntervalMs = options?.pollIntervalMs ?? ORDER_STREAM_POLL_MS;
+  const heartbeatMs = options?.heartbeatMs ?? ORDER_STREAM_HEARTBEAT_MS;
+  const getNow = options?.getNow ?? (() => new Date());
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let closed = false;
+  let initialized = false;
+  let pollInFlight = false;
+  const lastStatusByOrder = new Map<string, OrderStatus>();
+
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+  const close = () => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
+
+  safeWrite(res, `: connected ${' '.repeat(ORDER_STREAM_PADDING_BYTES)}\n\n`, close);
+
+  const emitEvent = (event: string, data: Record<string, unknown>) => {
+    if (closed) {
+      return;
+    }
+    safeWrite(res, `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`, close);
+  };
+
+  const pollOnce = async () => {
+    if (closed || res.writableEnded || pollInFlight) {
+      return;
+    }
+    pollInFlight = true;
+    try {
+      const { orders } = await listOrders(pool, userId, { now: getNow() });
+      if (closed || res.writableEnded) {
+        return;
+      }
+      if (!initialized) {
+        initialized = true;
+        for (const order of orders) {
+          lastStatusByOrder.set(order.order_id, order.status);
+        }
+        emitEvent('snapshot', { orders });
+        return;
+      }
+      for (const order of orders) {
+        const prevStatus = lastStatusByOrder.get(order.order_id);
+        if (prevStatus !== order.status) {
+          lastStatusByOrder.set(order.order_id, order.status);
+          emitEvent('order_status', { order: order as OrderView });
+        }
+      }
+    } catch (error) {
+      if (options?.onError) {
+        options.onError(error);
+      } else {
+        console.error(
+          'Order status stream poll failed:',
+          error instanceof Error ? error.message : 'Unknown error',
+        );
+      }
+    } finally {
+      pollInFlight = false;
+    }
+  };
+
+  heartbeatTimer = setInterval(() => {
+    if (closed || res.writableEnded) {
+      close();
+      return;
+    }
+    safeWrite(res, ': ping\n\n', close);
+  }, heartbeatMs);
+  heartbeatTimer.unref?.();
+
+  pollTimer = setInterval(() => {
+    void pollOnce();
+  }, pollIntervalMs);
+  pollTimer.unref?.();
+
+  res.on('close', close);
+  void pollOnce();
+
+  return { close, pollOnce };
 }
 
 function handleRouteError(res: Response, label: string, error: unknown): void {
@@ -37,12 +189,19 @@ function handleRouteError(res: Response, label: string, error: unknown): void {
   });
 }
 
-export function registerOrderRoutes(app: Express): void {
+export function registerOrderRoutes(
+  app: Express,
+  routeOptions?: {
+    getPool?: () => DbPool | null;
+    streamOptions?: OrderStreamOptions;
+  },
+): void {
   const jsonParser = express.json({ limit: '100kb' });
+  const resolvePool = routeOptions?.getPool ?? getDbPool;
 
   app.get('/api/cart', requireSession, async (_req: Request, res: Response) => {
     const user = res.locals.sessionUser as SessionUser;
-    const pool = getDbPool();
+    const pool = resolvePool();
     if (!pool) {
       res.status(503).json({ code: 'DB_UNAVAILABLE', error: 'Database not configured', reasons: [] });
       return;
@@ -63,7 +222,7 @@ export function registerOrderRoutes(app: Express): void {
     jsonParser,
     async (req: Request, res: Response) => {
       const user = res.locals.sessionUser as SessionUser;
-      const pool = getDbPool();
+      const pool = resolvePool();
       if (!pool) {
         res.status(503).json({ code: 'DB_UNAVAILABLE', error: 'Database not configured', reasons: [] });
         return;
@@ -84,7 +243,7 @@ export function registerOrderRoutes(app: Express): void {
     requireSession,
     async (req: Request, res: Response) => {
       const user = res.locals.sessionUser as SessionUser;
-      const pool = getDbPool();
+      const pool = resolvePool();
       if (!pool) {
         res.status(503).json({ code: 'DB_UNAVAILABLE', error: 'Database not configured', reasons: [] });
         return;
@@ -109,7 +268,7 @@ export function registerOrderRoutes(app: Express): void {
     requireSession,
     async (_req: Request, res: Response) => {
       const user = res.locals.sessionUser as SessionUser;
-      const pool = getDbPool();
+      const pool = resolvePool();
       if (!pool) {
         res.status(503).json({ code: 'DB_UNAVAILABLE', error: 'Database not configured', reasons: [] });
         return;
@@ -131,7 +290,7 @@ export function registerOrderRoutes(app: Express): void {
     jsonParser,
     async (req: Request, res: Response) => {
       const user = res.locals.sessionUser as SessionUser;
-      const pool = getDbPool();
+      const pool = resolvePool();
       if (!pool) {
         res.status(503).json({ code: 'DB_UNAVAILABLE', error: 'Database not configured', reasons: [] });
         return;
@@ -148,7 +307,7 @@ export function registerOrderRoutes(app: Express): void {
 
   app.get('/api/orders', requireSession, async (_req: Request, res: Response) => {
     const user = res.locals.sessionUser as SessionUser;
-    const pool = getDbPool();
+    const pool = resolvePool();
     if (!pool) {
       res.status(503).json({ code: 'DB_UNAVAILABLE', error: 'Database not configured', reasons: [] });
       return;
@@ -162,9 +321,23 @@ export function registerOrderRoutes(app: Express): void {
     }
   });
 
+  app.get('/api/orders/stream', requireSession, (req: Request, res: Response) => {
+    const user = res.locals.sessionUser as SessionUser;
+    const pool = resolvePool();
+    if (!pool) {
+      res.status(503).json({ code: 'DB_UNAVAILABLE', error: 'Database not configured', reasons: [] });
+      return;
+    }
+
+    const controller = startOrderStatusStream(res, pool, user.id, routeOptions?.streamOptions);
+    req.on('close', () => {
+      controller.close();
+    });
+  });
+
   app.get('/api/orders/:id', requireSession, async (req: Request, res: Response) => {
     const user = res.locals.sessionUser as SessionUser;
-    const pool = getDbPool();
+    const pool = resolvePool();
     if (!pool) {
       res.status(503).json({ code: 'DB_UNAVAILABLE', error: 'Database not configured', reasons: [] });
       return;

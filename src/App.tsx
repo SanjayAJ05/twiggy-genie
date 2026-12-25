@@ -61,6 +61,7 @@ export default function App() {
   }, []);
 
   async function handleLogout() {
+    window.dispatchEvent(new Event('tg-logout'));
     await logout().catch(() => {});
     setSession(null);
     navigate('/');

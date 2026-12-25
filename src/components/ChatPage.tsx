@@ -32,7 +32,7 @@ interface LiveToolTrace extends ChatToolTraceEntry {
 
 interface DisplayMessage {
   id: string;
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'system';
   content: string;
   tool_calls: LiveToolTrace[];
   isError?: boolean;
@@ -172,6 +172,9 @@ export function ChatPage() {
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const knownOrderStatusesRef = useRef<Map<string, OrderStatus>>(new Map());
+  const seenTransitionsRef = useRef<Set<string>>(new Set());
+  const eventSourceRef = useRef<EventSource | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -184,6 +187,10 @@ export function ChatPage() {
         setCart(data.cart);
         setPending(data.pending_confirmation);
         setOrders(data.orders);
+        for (const order of data.orders) {
+          knownOrderStatusesRef.current.set(order.order_id, order.status);
+          seenTransitionsRef.current.add(`${order.order_id}:${order.status}`);
+        }
       })
       .catch((err) => {
         if (!active) {
@@ -200,6 +207,96 @@ export function ChatPage() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (loading || typeof EventSource === 'undefined') {
+      return;
+    }
+
+    const closeStream = () => {
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
+      }
+    };
+
+    const source = new EventSource('/api/orders/stream', { withCredentials: true });
+    eventSourceRef.current = source;
+
+    source.addEventListener('snapshot', (event) => {
+      try {
+        const payload = JSON.parse((event as MessageEvent<string>).data) as {
+          orders?: OrderView[];
+        };
+        if (!Array.isArray(payload.orders)) {
+          return;
+        }
+        setOrders(payload.orders);
+        // Seed state on connect and reconnect without adding chat lines.
+        for (const order of payload.orders) {
+          knownOrderStatusesRef.current.set(order.order_id, order.status);
+          seenTransitionsRef.current.add(`${order.order_id}:${order.status}`);
+        }
+      } catch {
+        // Ignore malformed SSE payload
+      }
+    });
+
+    source.addEventListener('order_status', (event) => {
+      try {
+        const payload = JSON.parse((event as MessageEvent<string>).data) as {
+          order?: OrderView;
+        };
+        const updated = payload.order;
+        if (!updated || !updated.order_id || !updated.status) {
+          return;
+        }
+        setOrders((prev) => {
+          const exists = prev.some((o) => o.order_id === updated.order_id);
+          if (exists) {
+            return prev.map((o) => (o.order_id === updated.order_id ? updated : o));
+          }
+          return [updated, ...prev];
+        });
+
+        const prevStatus = knownOrderStatusesRef.current.get(updated.order_id);
+        const transitionKey = `${updated.order_id}:${updated.status}`;
+        knownOrderStatusesRef.current.set(updated.order_id, updated.status);
+
+        if (
+          prevStatus !== undefined &&
+          prevStatus !== updated.status &&
+          !seenTransitionsRef.current.has(transitionKey)
+        ) {
+          seenTransitionsRef.current.add(transitionKey);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `order-status-${updated.order_id}-${updated.status}`,
+              role: 'system',
+              content: `${updated.restaurant_name}: your order is now ${updated.status}`,
+              tool_calls: [],
+            },
+          ]);
+        } else {
+          seenTransitionsRef.current.add(transitionKey);
+        }
+      } catch {
+        // Ignore malformed SSE payload
+      }
+    });
+
+    window.addEventListener('pagehide', closeStream);
+    window.addEventListener('beforeunload', closeStream);
+    window.addEventListener('tg-logout', closeStream);
+
+    return () => {
+      window.removeEventListener('pagehide', closeStream);
+      window.removeEventListener('beforeunload', closeStream);
+      window.removeEventListener('tg-logout', closeStream);
+      closeStream();
+    };
+  }, [loading]);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -277,6 +374,8 @@ export function ChatPage() {
       } else if (evt.event === 'preview') {
         setPending(evt.data);
       } else if (evt.event === 'order') {
+        knownOrderStatusesRef.current.set(evt.data.order_id, evt.data.status);
+        seenTransitionsRef.current.add(`${evt.data.order_id}:${evt.data.status}`);
         setOrders((prev) => {
           const rest = prev.filter((o) => o.order_id !== evt.data.order_id);
           return [evt.data, ...rest];
@@ -405,6 +504,15 @@ export function ChatPage() {
           )}
 
           {messages.map((msg, msgIdx) => {
+            if (msg.role === 'system') {
+              return (
+                <div key={msg.id} className="flex justify-center">
+                  <p className="rounded-md bg-neutral-100 px-3 py-1 text-xs text-neutral-600">
+                    {msg.content}
+                  </p>
+                </div>
+              );
+            }
             const isActiveStream =
               msg.role === 'assistant' && sending && msgIdx === messages.length - 1;
             const hasContent = msg.content.trim().length > 0;

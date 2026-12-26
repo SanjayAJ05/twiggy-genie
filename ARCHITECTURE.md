@@ -12,6 +12,8 @@ flowchart LR
   R[REST /api] --> S
   S --> D[(Postgres)]
   R --> Q[Search and menus] --> D
+  F[Friend with shared link] -->|guest token| H[Share API /api/share]
+  H --> S
 ```
 
 ## Main files
@@ -24,6 +26,7 @@ flowchart LR
 | `server/authRoutes.ts` | Sign up, log in, sessions, tokens, eval token |
 | `server/search.ts`, `geo.ts`, `openHours.ts` | Search, ETA, opening hours |
 | `server/orderRoutes.ts` | Cart, order and group endpoints, live status stream |
+| `server/shareRoutes.ts`, `shareService.ts` | Shared-link group orders and guest access |
 | `server/seed.ts` | Schema and one-time seeding |
 
 ## Data model
@@ -39,6 +42,8 @@ flowchart LR
 | `chat_messages` | History, tool trace, tokens, latency |
 | `chat_pending_confirmations`, `chat_price_limits` | Genie's state between messages |
 | `group_members`, `group_order_settings` | Guests' diet and allergies, and the on/off switch |
+| `group_share_links`, `group_guest_sessions` | Hashed link and guest tokens, expiry, revocation |
+| `group_cart_contributions` | Who added which dish, and how many |
 
 ## Safety design
 
@@ -54,6 +59,8 @@ flowchart LR
 
 **Group orders.** When switched on, the profile that the order rules load uses the union of everyone's allergies and the strictest diet (jain, veg, eggetarian, nonveg). It can only tighten rules, applies to Genie and MCP, and a preview made before a change is checked again when the order is placed.
 
+**Shared-link guests.** The host creates a link that lasts 2 hours; only one is active at a time and the host can revoke it. A friend joins without an account by giving a name, diet and allergies, which turns group mode on. The guest token works only on `/api/share` for that link. Guests can see safe dishes, add to the host's cart and remove only what they added. They cannot see the host's profile, address or orders, chat, preview or place an order. Every guest add goes through the same `add_to_cart` rules, and any change by a guest cancels the host's pending preview. Join and guest requests are rate limited.
+
 **Allergies stated in chat** are only ever added, never removed, and only from words inside the allergy phrase.
 
 **Secrets.** Passwords are hashed with scrypt and a salt. Tokens are stored as hashes.
@@ -63,6 +70,10 @@ flowchart LR
 `GET /api/orders/stream` is a Server-Sent Events stream for the signed-in user. Every 3 seconds it derives each order's status and sends only changes. The status lines shown in chat are not sent to the model.
 
 Preference memory is read from the user's own past orders (cancelled ones ignored); the top three dishes are summarised for the model. A reorder goes through the same cart, safety checks, preview and confirmation.
+
+## Voice
+
+Speech input and spoken replies use the browser's own speech features. Spoken replies are off until the user turns them on. Dictated text goes into the message box and is never sent by itself.
 
 ## Trade-offs
 
@@ -75,10 +86,12 @@ Preference memory is read from the user's own past orders (cancelled ones ignore
 | Stateless MCP requests | Works across instances | No server-initiated messages |
 | Tracking polls the database | No message broker needed | One query loop per open chat page |
 | Memory from order history | No separate preference store | Learns only what was ordered |
-| Group as one account | Small change in one place | No separate carts or bill splitting |
+| Group shares the host's cart | One set of rules, one confirmation by the host | No separate carts or bill splitting |
+| Friends join by link without an account | Quick to join | Anyone holding the link can join and add dishes until it expires or is revoked |
+| Revoking a link keeps group members | Their allergies stay protected for the current order | The host removes them by hand |
 
 **What the server cannot prove.** Over MCP, the server can require a preview and a flag, but it cannot prove that a human said yes. That depends on the client. Genie adds its own check.
 
 ## With more time
 
-Use real addresses and road travel time, move rate limits to shared storage, and give group guests their own carts.
+Use real addresses and road travel time, move rate limits to shared storage, and add separate bills for group members.

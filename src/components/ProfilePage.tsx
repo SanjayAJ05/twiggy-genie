@@ -1,12 +1,18 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Trash2, Users } from 'lucide-react';
 import {
   ALLERGENS,
   CITIES,
   DIETS,
+  addGroupMember,
   createMcpToken,
+  getGroup,
+  removeGroupMember,
+  setGroupOrderEnabled,
   updateProfile,
   type AuthProfileResponse,
   type CreatedTokenResponse,
+  type GroupOrderState,
 } from '../lib/api.ts';
 
 interface ProfilePageProps {
@@ -32,6 +38,38 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
   const [tokenError, setTokenError] = useState<string | null>(null);
   const [createdToken, setCreatedToken] = useState<CreatedTokenResponse | null>(null);
   const [copied, setCopied] = useState(false);
+
+  const [group, setGroup] = useState<GroupOrderState | null>(null);
+  const [groupLoading, setGroupLoading] = useState(true);
+  const [groupBusy, setGroupBusy] = useState(false);
+  const [groupError, setGroupError] = useState<string | null>(null);
+  const [groupMessage, setGroupMessage] = useState<string | null>(null);
+  const [memberName, setMemberName] = useState('');
+  const [memberDiet, setMemberDiet] = useState<string>('veg');
+  const [memberAllergens, setMemberAllergens] = useState<string[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    getGroup()
+      .then((state) => {
+        if (active) {
+          setGroup(state);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setGroupError(err instanceof Error ? err.message : 'Failed to load group order settings.');
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setGroupLoading(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [data.profile.diet, data.profile.allergens]);
 
   function toggleAllergen(allergen: string) {
     setAllergens((prev) =>
@@ -108,6 +146,77 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
       setCopied(true);
     } catch {
       setCopied(false);
+    }
+  }
+
+  function toggleMemberAllergen(allergen: string) {
+    setMemberAllergens((prev) =>
+      prev.includes(allergen) ? prev.filter((item) => item !== allergen) : [...prev, allergen],
+    );
+  }
+
+  async function handleToggleGroupOrder() {
+    if (!group || groupBusy) return;
+    setGroupError(null);
+    setGroupMessage(null);
+    setGroupBusy(true);
+    try {
+      const next = await setGroupOrderEnabled(!group.enabled);
+      setGroup(next);
+      setGroupMessage(
+        next.enabled
+          ? `Group order turned on for ${next.people_count} people.`
+          : 'Group order turned off. Only your profile rules apply.',
+      );
+    } catch (err) {
+      setGroupError(err instanceof Error ? err.message : 'Failed to update group order setting.');
+    } finally {
+      setGroupBusy(false);
+    }
+  }
+
+  async function handleAddMember(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!group || groupBusy) return;
+    const trimmedName = memberName.trim();
+    if (!trimmedName) {
+      setGroupError('Enter a name for the group member.');
+      return;
+    }
+    setGroupError(null);
+    setGroupMessage(null);
+    setGroupBusy(true);
+    try {
+      const next = await addGroupMember({
+        name: trimmedName,
+        diet: memberDiet,
+        allergens: memberAllergens,
+      });
+      setGroup(next);
+      setMemberName('');
+      setMemberDiet('veg');
+      setMemberAllergens([]);
+      setGroupMessage(`Added ${trimmedName} to your group.`);
+    } catch (err) {
+      setGroupError(err instanceof Error ? err.message : 'Failed to add group member.');
+    } finally {
+      setGroupBusy(false);
+    }
+  }
+
+  async function handleRemoveMember(memberId: string, name: string) {
+    if (groupBusy) return;
+    setGroupError(null);
+    setGroupMessage(null);
+    setGroupBusy(true);
+    try {
+      const next = await removeGroupMember(memberId);
+      setGroup(next);
+      setGroupMessage(`Removed ${name} from your group.`);
+    } catch (err) {
+      setGroupError(err instanceof Error ? err.message : 'Failed to remove group member.');
+    } finally {
+      setGroupBusy(false);
     }
   }
 
@@ -272,6 +381,214 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
             {saving ? 'Saving...' : 'Save profile'}
           </button>
         </form>
+      </section>
+
+      <section className="rounded-2xl border border-[#e7dfd5] bg-white p-6 shadow-sm sm:p-7">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-orange-50 text-[#c2410c]">
+              <Users className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div>
+              <h2 className="text-lg font-semibold text-[#1f1a17]">Group order</h2>
+              <p className="mt-0.5 text-sm text-stone-600">
+                Add up to 5 people. When turned on, orders follow the strictest diet and all allergies combined.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={group?.enabled ?? false}
+            aria-label="Toggle group order"
+            disabled={groupLoading || groupBusy || !group}
+            onClick={() => void handleToggleGroupOrder()}
+            className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2 disabled:opacity-50 ${
+              group?.enabled
+                ? 'border-[#c2410c] bg-[#c2410c]'
+                : 'border-[#d6cbc0] bg-[#efe9e0]'
+            }`}
+          >
+            <span
+              className={`inline-block h-5 w-5 rounded-full bg-white shadow-xs transition-transform ${
+                group?.enabled ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        {groupLoading && (
+          <p className="mt-4 text-sm text-stone-600">Loading group order settings…</p>
+        )}
+
+        {!groupLoading && group && (
+          <div className="mt-5 space-y-5">
+            <div
+              className={`rounded-xl border px-4 py-3 text-sm ${
+                group.enabled
+                  ? 'border-orange-300 bg-orange-50 text-orange-950'
+                  : 'border-[#e7dfd5] bg-[#fcf9f5] text-stone-700'
+              }`}
+            >
+              {group.enabled ? (
+                <>
+                  <p className="font-semibold">
+                    Group order on: safe for {group.people_count} people
+                  </p>
+                  <p className="mt-0.5 text-xs text-orange-900">
+                    Diet: {group.effective_diet} · Avoid:{' '}
+                    {group.effective_allergens.length > 0
+                      ? group.effective_allergens.join(', ')
+                      : 'none'}
+                  </p>
+                </>
+              ) : (
+                <p>
+                  Group order is off. Orders only use your own diet ({data.profile.diet}) and allergies.
+                </p>
+              )}
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-stone-800">Members</h3>
+                <span className="text-xs font-medium text-stone-600 tabular-nums">
+                  {group.members.length} / {group.max_members}
+                </span>
+              </div>
+
+              {group.members.length === 0 ? (
+                <p className="mt-2 rounded-xl border border-dashed border-[#d6cbc0] bg-[#fcf9f5] px-3.5 py-3 text-sm text-stone-600">
+                  No group members added yet.
+                </p>
+              ) : (
+                <ul className="mt-2 space-y-2">
+                  {group.members.map((member) => (
+                    <li
+                      key={member.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#e7dfd5] bg-[#fcf9f5] px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold text-[#1f1a17]">
+                          {member.name}
+                        </p>
+                        <p className="text-xs text-stone-600">
+                          Diet: {member.diet} · Allergens:{' '}
+                          {member.allergens.length > 0 ? member.allergens.join(', ') : 'none'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={groupBusy}
+                        onClick={() => void handleRemoveMember(member.id, member.name)}
+                        aria-label={`Remove ${member.name}`}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#d6cbc0] bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Remove</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <form
+              onSubmit={handleAddMember}
+              className="space-y-3 rounded-xl border border-[#e7dfd5] bg-[#fcf9f5] p-4"
+            >
+              <h3 className="text-sm font-semibold text-stone-800">Add a member</h3>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="group-member-name" className="block text-xs font-medium text-stone-800">
+                    Name
+                  </label>
+                  <input
+                    id="group-member-name"
+                    type="text"
+                    maxLength={80}
+                    placeholder="e.g. Asha"
+                    value={memberName}
+                    onChange={(e) => setMemberName(e.target.value)}
+                    disabled={groupBusy || group.members.length >= group.max_members}
+                    className="mt-1 w-full rounded-xl border border-[#d6cbc0] bg-white px-3 py-2 text-sm text-[#1f1a17] transition-colors focus:border-[#c2410c] focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 disabled:opacity-60"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="group-member-diet" className="block text-xs font-medium text-stone-800">
+                    Diet
+                  </label>
+                  <select
+                    id="group-member-diet"
+                    value={memberDiet}
+                    onChange={(e) => setMemberDiet(e.target.value)}
+                    disabled={groupBusy || group.members.length >= group.max_members}
+                    className="mt-1 w-full rounded-xl border border-[#d6cbc0] bg-white px-3 py-2 text-sm text-[#1f1a17] transition-colors focus:border-[#c2410c] focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 disabled:opacity-60"
+                  >
+                    {DIETS.map((item) => (
+                      <option key={item} value={item}>
+                        {item}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <fieldset disabled={groupBusy || group.members.length >= group.max_members}>
+                <legend className="block text-xs font-medium text-stone-800">Allergens</legend>
+                <div className="mt-1.5 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {ALLERGENS.map((item) => {
+                    const checked = memberAllergens.includes(item);
+                    return (
+                      <label
+                        key={item}
+                        className={`flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
+                          checked
+                            ? 'border-orange-300 bg-orange-50 text-orange-900'
+                            : 'border-[#e7dfd5] bg-white text-stone-800 hover:bg-stone-50'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleMemberAllergen(item)}
+                          className="h-3.5 w-3.5 rounded border-[#d6cbc0] accent-[#c2410c] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600"
+                        />
+                        <span>{item}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </fieldset>
+
+              <button
+                type="submit"
+                disabled={groupBusy || group.members.length >= group.max_members}
+                className="min-h-[40px] rounded-xl bg-[#c2410c] px-4 py-2 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#9a3412] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2 disabled:opacity-50"
+              >
+                {group.members.length >= group.max_members
+                  ? 'Group limit reached (5)'
+                  : groupBusy
+                    ? 'Updating...'
+                    : 'Add member'}
+              </button>
+            </form>
+          </div>
+        )}
+
+        {groupError && (
+          <p className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-800" role="alert">
+            {groupError}
+          </p>
+        )}
+        {groupMessage && (
+          <p className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm text-emerald-800" role="status">
+            {groupMessage}
+          </p>
+        )}
       </section>
 
       <section className="rounded-2xl border border-[#e7dfd5] bg-white p-6 shadow-sm sm:p-7">

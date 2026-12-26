@@ -6,6 +6,7 @@ import { generateId } from './crypto.ts';
 import { createMcpServer } from './mcp.ts';
 import { normalizeAllergens } from './normalize.ts';
 import {
+  getGroupOrderState,
   listOrders,
   viewCart,
   type CartView,
@@ -316,6 +317,7 @@ interface ProfileSummary {
   diet: string;
   allergens: string[];
   budget: number;
+  groupPeopleCount?: number;
 }
 
 interface PendingRow {
@@ -1032,6 +1034,11 @@ export function buildSystemPrompt(
     'You are Twiggy Genie, a concise, helpful food ordering assistant.',
     `User profile (enforced server-side): city=${profile.city}, diet=${profile.diet}, allergens=${allergenList}, budget=${profile.budget}.`,
   ];
+  if (profile.groupPeopleCount && profile.groupPeopleCount > 1) {
+    lines.push(
+      `Group order is ON for ${profile.groupPeopleCount} people (enforced server-side). The diet and allergens above already combine everyone's restrictions and must never be loosened.`,
+    );
+  }
   if (activePriceLimit !== null) {
     lines.push(
       `Active user-stated price limit (enforced server-side): max total ${activePriceLimit}. Only suggest, add, and preview items whose total is <= ${activePriceLimit}. Alternatives must also be within ${activePriceLimit}. If no safe option exists within ${activePriceLimit}, say plainly "No safe option is available under ₹${activePriceLimit} in ${profile.city}." and offer one next step such as raising the limit, adding nothing.`,
@@ -2181,11 +2188,21 @@ async function fetchProfileSummary(pool: DbPool, userId: string): Promise<Profil
   if (!row) {
     throw new Error('User profile not found');
   }
+  const groupState = await getGroupOrderState(pool, userId);
+  if (!groupState.enabled) {
+    return {
+      city: row.city,
+      diet: row.diet,
+      allergens: Array.isArray(row.allergens) ? row.allergens : [],
+      budget: row.budget,
+    };
+  }
   return {
     city: row.city,
-    diet: row.diet,
-    allergens: Array.isArray(row.allergens) ? row.allergens : [],
+    diet: groupState.effective_diet,
+    allergens: groupState.effective_allergens,
     budget: row.budget,
+    groupPeopleCount: groupState.people_count,
   };
 }
 

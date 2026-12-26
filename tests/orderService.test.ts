@@ -267,6 +267,14 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
       return { rows: profile ? ([{ ...profile, allergens: [...profile.allergens] }] as T[]) : [] };
     }
 
+    if (norm.includes('FROM group_order_settings WHERE user_id = $1')) {
+      return { rows: [] };
+    }
+
+    if (norm.includes('FROM group_members WHERE user_id = $1')) {
+      return { rows: [] };
+    }
+
     if (norm.startsWith('SELECT AVG(lat) AS avg_lat, AVG(lng) AS avg_lng FROM restaurants')) {
       const city = String(params[0]).toLowerCase();
       const matching = [...target.restaurants.values()].filter((r) => r.city.toLowerCase() === city);

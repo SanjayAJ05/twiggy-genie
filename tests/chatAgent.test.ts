@@ -280,6 +280,12 @@ function createFakeDb(): { pool: DbPool; state: FakeState } {
       const profile = target.profiles.get(String(params[0]));
       return { rows: profile ? ([{ ...profile, allergens: [...profile.allergens] }] as T[]) : [] };
     }
+    if (sql.includes('FROM group_order_settings WHERE user_id = $1')) {
+      return { rows: [] };
+    }
+    if (sql.includes('FROM group_members WHERE user_id = $1')) {
+      return { rows: [] };
+    }
     if (sql.startsWith('UPDATE profiles SET allergens = $1')) {
       const profile = target.profiles.get(String(params[1]));
       if (profile) {

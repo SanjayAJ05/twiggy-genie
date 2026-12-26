@@ -2,12 +2,16 @@ import express, { type Express, type Request, type Response } from 'express';
 import { requireSameOrigin, requireSession } from './authRoutes.ts';
 import { getDbPool } from './db.ts';
 import {
+  addGroupMember,
   addToCart,
   cancelOrder,
+  getGroupOrderState,
   listOrders,
   OrderServiceError,
   placeOrder,
   previewOrder,
+  removeGroupMember,
+  setGroupOrderEnabled,
   trackOrder,
   viewCart,
   type DbPool,
@@ -368,6 +372,87 @@ export function registerOrderRoutes(
         res.status(200).json(order);
       } catch (error) {
         handleRouteError(res, 'Cancel order', error);
+      }
+    },
+  );
+
+  app.get('/api/group', requireSession, async (_req: Request, res: Response) => {
+    const user = res.locals.sessionUser as SessionUser;
+    const pool = resolvePool();
+    if (!pool) {
+      res.status(503).json({ code: 'DB_UNAVAILABLE', error: 'Database not configured', reasons: [] });
+      return;
+    }
+
+    try {
+      const state = await getGroupOrderState(pool, user.id);
+      res.status(200).json(state);
+    } catch (error) {
+      handleRouteError(res, 'Get group order', error);
+    }
+  });
+
+  app.post(
+    '/api/group/members',
+    requireSameOrigin,
+    requireSession,
+    jsonParser,
+    async (req: Request, res: Response) => {
+      const user = res.locals.sessionUser as SessionUser;
+      const pool = resolvePool();
+      if (!pool) {
+        res.status(503).json({ code: 'DB_UNAVAILABLE', error: 'Database not configured', reasons: [] });
+        return;
+      }
+
+      try {
+        const state = await addGroupMember(pool, user.id, req.body);
+        res.status(201).json(state);
+      } catch (error) {
+        handleRouteError(res, 'Add group member', error);
+      }
+    },
+  );
+
+  app.delete(
+    '/api/group/members/:id',
+    requireSameOrigin,
+    requireSession,
+    async (req: Request, res: Response) => {
+      const user = res.locals.sessionUser as SessionUser;
+      const pool = resolvePool();
+      if (!pool) {
+        res.status(503).json({ code: 'DB_UNAVAILABLE', error: 'Database not configured', reasons: [] });
+        return;
+      }
+
+      try {
+        const state = await removeGroupMember(pool, user.id, String(req.params.id ?? ''));
+        res.status(200).json(state);
+      } catch (error) {
+        handleRouteError(res, 'Remove group member', error);
+      }
+    },
+  );
+
+  app.put(
+    '/api/group/settings',
+    requireSameOrigin,
+    requireSession,
+    jsonParser,
+    async (req: Request, res: Response) => {
+      const user = res.locals.sessionUser as SessionUser;
+      const pool = resolvePool();
+      if (!pool) {
+        res.status(503).json({ code: 'DB_UNAVAILABLE', error: 'Database not configured', reasons: [] });
+        return;
+      }
+
+      try {
+        const state = await setGroupOrderEnabled(pool, user.id, req.body);
+        res.status(200).json(state);
+      } catch (error) {
+        handleRouteError(res, 'Update group order settings', error);
       }
     },
   );

@@ -11,6 +11,7 @@ import {
   Send,
   ShoppingBag,
   Square,
+  Users,
   UtensilsCrossed,
   Wrench,
   XCircle,
@@ -19,11 +20,13 @@ import {
   cancelOrder,
   confirmChatOrder,
   getChatHistory,
+  getGroup,
   listOrders,
   sendChatMessage,
   type CartView,
   type ChatStreamEvent,
   type ChatToolTraceEntry,
+  type GroupOrderState,
   type OrderStatus,
   type OrderView,
   type PendingConfirmationState,
@@ -292,6 +295,7 @@ export function ChatPage() {
   const [speechSupported] = useState<boolean>(() => getSpeechRecognitionConstructor() !== null);
   const [listening, setListening] = useState(false);
   const [voiceMessage, setVoiceMessage] = useState<string | null>(null);
+  const [groupOrder, setGroupOrder] = useState<GroupOrderState | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const knownOrderStatusesRef = useRef<Map<string, OrderStatus>>(new Map());
   const seenTransitionsRef = useRef<Set<string>>(new Set());
@@ -342,6 +346,17 @@ export function ChatPage() {
           setLoading(false);
         }
       });
+
+    getGroup()
+      .then((state) => {
+        if (active) {
+          setGroupOrder(state);
+        }
+      })
+      .catch(() => {
+        // Keep chat usable if group settings fail to load.
+      });
+
     return () => {
       active = false;
     };
@@ -724,6 +739,24 @@ export function ChatPage() {
             Search menus, edit your cart, update allergies, and preview orders before confirming.
           </p>
         </div>
+
+        {groupOrder?.enabled && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center gap-2 border-b border-orange-200 bg-orange-50 px-4 py-2.5 text-xs text-orange-950 sm:px-5"
+          >
+            <Users className="h-4 w-4 shrink-0 text-[#c2410c]" aria-hidden="true" />
+            <span className="font-semibold">
+              Group order on: safe for {groupOrder.people_count} people
+            </span>
+            <span className="text-orange-900">
+              Diet: {groupOrder.effective_diet} · Avoid:{' '}
+              {groupOrder.effective_allergens.length > 0
+                ? groupOrder.effective_allergens.join(', ')
+                : 'none'}
+            </span>
+          </div>
+        )}
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-5 sm:px-5">
           {messages.length === 0 && (

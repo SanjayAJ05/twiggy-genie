@@ -259,6 +259,51 @@ export function cancelOrder(orderId: string): Promise<OrderView> {
   });
 }
 
+export interface GroupMemberView {
+  id: string;
+  name: string;
+  diet: string;
+  allergens: string[];
+  created_at: string;
+}
+
+export interface GroupOrderState {
+  enabled: boolean;
+  members: GroupMemberView[];
+  max_members: number;
+  people_count: number;
+  effective_diet: string;
+  effective_allergens: string[];
+}
+
+export function getGroup(): Promise<GroupOrderState> {
+  return requestJson<GroupOrderState>('/api/group');
+}
+
+export function addGroupMember(payload: {
+  name: string;
+  diet: string;
+  allergens: string[];
+}): Promise<GroupOrderState> {
+  return requestJson<GroupOrderState>('/api/group/members', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function removeGroupMember(memberId: string): Promise<GroupOrderState> {
+  return requestJson<GroupOrderState>(`/api/group/members/${encodeURIComponent(memberId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function setGroupOrderEnabled(enabled: boolean): Promise<GroupOrderState> {
+  return requestJson<GroupOrderState>('/api/group/settings', {
+    method: 'PUT',
+    body: JSON.stringify({ enabled }),
+  });
+}
+
 function parseSseBlock(block: string): ChatStreamEvent | null {
   let eventName = 'message';
   const dataLines: string[] = [];

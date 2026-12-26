@@ -1,7 +1,14 @@
 import { z } from 'zod';
 import { generateId, generateOpaqueToken, hashToken } from './crypto.ts';
 import { haversineKm, travelMinutes, type Coordinates } from './geo.ts';
-import { normalizeAllergens, normalizeCity, normalizeDiet } from './normalize.ts';
+import {
+  allergensSchema,
+  dietSchema,
+  normalizeAllergens,
+  normalizeCity,
+  normalizeDiet,
+  type AllowedDiet,
+} from './normalize.ts';
 import { canTakeOrders, isEnforceOpenHoursEnabled } from './openHours.ts';
 
 export interface DbQueryResult<T = Record<string, unknown>> {
@@ -27,6 +34,14 @@ export const CONFIRMATION_TTL_MS = 5 * 60 * 1000;
 export const HIGH_VALUE_THRESHOLD = 2000;
 export const MAX_ITEM_QUANTITY = 50;
 export const MAX_SAFE_DISHES_PER_RESTAURANT = 5;
+export const MAX_GROUP_MEMBERS = 5;
+
+export const DIET_STRICTNESS: Record<AllowedDiet, number> = {
+  jain: 0,
+  veg: 1,
+  eggetarian: 2,
+  nonveg: 3,
+};
 
 export type OrderStatus =
   | 'PLACED'
@@ -513,7 +528,97 @@ function ruleErrorFromEvaluation(
   return new OrderServiceError('RULE_VIOLATION', reasons.join(' '), 400, reasons);
 }
 
-async function fetchProfile(db: DbPool | DbClient, userId: string): Promise<ProfileRecord> {
+export interface GroupMemberRecord {
+  id: string;
+  user_id: string;
+  name: string;
+  diet: string;
+  allergens: string[];
+  created_at: Date | string;
+}
+
+export interface GroupMemberView {
+  id: string;
+  name: string;
+  diet: string;
+  allergens: string[];
+  created_at: string;
+}
+
+export interface GroupOrderState {
+  enabled: boolean;
+  members: GroupMemberView[];
+  max_members: number;
+  people_count: number;
+  effective_diet: string;
+  effective_allergens: string[];
+}
+
+export const groupMemberInputSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1, 'Member name is required.')
+    .max(80, 'Member name must be 80 characters or fewer.'),
+  diet: dietSchema,
+  allergens: allergensSchema.default([]),
+});
+
+export const groupSettingsInputSchema = z.object({
+  enabled: z.boolean(),
+});
+
+export function combineStrictestDiet(baseDiet: string, memberDiets: string[]): AllowedDiet {
+  let strictest: AllowedDiet = normalizeDiet(baseDiet) ?? 'jain';
+  for (const raw of memberDiets) {
+    const candidate = normalizeDiet(raw);
+    if (!candidate) {
+      continue;
+    }
+    if (DIET_STRICTNESS[candidate] < DIET_STRICTNESS[strictest]) {
+      strictest = candidate;
+    }
+  }
+  return strictest;
+}
+
+export function combineAllergensUnion(
+  baseAllergens: string[],
+  memberAllergenLists: string[][],
+): string[] {
+  const combined: string[] = [];
+  const seen = new Set<string>();
+
+  const pushAllergen = (raw: string) => {
+    const normalized = normalizeAllergens([raw]);
+    if (normalized.ok) {
+      for (const item of normalized.value) {
+        if (!seen.has(item)) {
+          seen.add(item);
+          combined.push(item);
+        }
+      }
+      return;
+    }
+    const fallback = raw.trim().toLowerCase();
+    if (fallback && !seen.has(fallback)) {
+      seen.add(fallback);
+      combined.push(fallback);
+    }
+  };
+
+  for (const item of baseAllergens) {
+    pushAllergen(item);
+  }
+  for (const list of memberAllergenLists) {
+    for (const item of list) {
+      pushAllergen(item);
+    }
+  }
+  return combined;
+}
+
+async function fetchRawProfile(db: DbPool | DbClient, userId: string): Promise<ProfileRecord> {
   const result = await db.query<ProfileRecord>(
     `SELECT user_id, city, address, lat, lng, diet, allergens, budget
     FROM profiles
@@ -525,6 +630,237 @@ async function fetchProfile(db: DbPool | DbClient, userId: string): Promise<Prof
     throw new OrderServiceError('PROFILE_NOT_FOUND', 'User profile not found.', 404);
   }
   return profile;
+}
+
+async function fetchGroupOrderEnabled(db: DbPool | DbClient, userId: string): Promise<boolean> {
+  const result = await db.query<{ enabled: boolean }>(
+    `SELECT enabled
+    FROM group_order_settings
+    WHERE user_id = $1`,
+    [userId],
+  );
+  return result.rows[0]?.enabled === true;
+}
+
+async function fetchGroupMembers(
+  db: DbPool | DbClient,
+  userId: string,
+): Promise<GroupMemberRecord[]> {
+  const result = await db.query<GroupMemberRecord>(
+    `SELECT id, user_id, name, diet, allergens, created_at
+    FROM group_members
+    WHERE user_id = $1
+    ORDER BY created_at ASC, id ASC`,
+    [userId],
+  );
+  return result.rows;
+}
+
+function serializeGroupMember(row: GroupMemberRecord): GroupMemberView {
+  return {
+    id: row.id,
+    name: row.name,
+    diet: row.diet,
+    allergens: Array.isArray(row.allergens) ? [...row.allergens] : [],
+    created_at:
+      row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+  };
+}
+
+function buildGroupOrderState(
+  profile: ProfileRecord,
+  enabled: boolean,
+  members: GroupMemberRecord[],
+): GroupOrderState {
+  const ownAllergens = Array.isArray(profile.allergens) ? [...profile.allergens] : [];
+  if (!enabled) {
+    return {
+      enabled: false,
+      members: members.map(serializeGroupMember),
+      max_members: MAX_GROUP_MEMBERS,
+      people_count: 1,
+      effective_diet: profile.diet,
+      effective_allergens: ownAllergens,
+    };
+  }
+
+  return {
+    enabled: true,
+    members: members.map(serializeGroupMember),
+    max_members: MAX_GROUP_MEMBERS,
+    people_count: 1 + members.length,
+    effective_diet: combineStrictestDiet(
+      profile.diet,
+      members.map((m) => m.diet),
+    ),
+    effective_allergens: combineAllergensUnion(
+      ownAllergens,
+      members.map((m) => (Array.isArray(m.allergens) ? m.allergens : [])),
+    ),
+  };
+}
+
+async function fetchProfile(db: DbPool | DbClient, userId: string): Promise<ProfileRecord> {
+  const profile = await fetchRawProfile(db, userId);
+  const groupEnabled = await fetchGroupOrderEnabled(db, userId);
+  if (!groupEnabled) {
+    return profile;
+  }
+
+  const members = await fetchGroupMembers(db, userId);
+  if (members.length === 0) {
+    return profile;
+  }
+
+  const ownAllergens = Array.isArray(profile.allergens) ? profile.allergens : [];
+  return {
+    ...profile,
+    diet: combineStrictestDiet(
+      profile.diet,
+      members.map((m) => m.diet),
+    ),
+    allergens: combineAllergensUnion(
+      ownAllergens,
+      members.map((m) => (Array.isArray(m.allergens) ? m.allergens : [])),
+    ),
+  };
+}
+
+export async function getGroupOrderState(
+  pool: DbPool,
+  userId: string,
+): Promise<GroupOrderState> {
+  const profile = await fetchRawProfile(pool, userId);
+  const enabled = await fetchGroupOrderEnabled(pool, userId);
+  const members = await fetchGroupMembers(pool, userId);
+  return buildGroupOrderState(profile, enabled, members);
+}
+
+export async function addGroupMember(
+  pool: DbPool,
+  userId: string,
+  rawInput: unknown,
+): Promise<GroupOrderState> {
+  const parsed = groupMemberInputSchema.safeParse(rawInput ?? {});
+  if (!parsed.success) {
+    throw new OrderServiceError(
+      'INVALID_INPUT',
+      parsed.error.issues.map((i) => i.message).join('; '),
+      400,
+    );
+  }
+  const { name, diet, allergens } = parsed.data;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [userId]);
+
+    const profile = await fetchRawProfile(client, userId);
+    const existing = await fetchGroupMembers(client, userId);
+    if (existing.length >= MAX_GROUP_MEMBERS) {
+      throw new OrderServiceError(
+        'GROUP_FULL',
+        `You can add up to ${MAX_GROUP_MEMBERS} group members.`,
+        400,
+      );
+    }
+
+    await client.query(
+      `INSERT INTO group_members (id, user_id, name, diet, allergens)
+      VALUES ($1, $2, $3, $4, $5)`,
+      [generateId(), userId, name, diet, allergens],
+    );
+
+    const enabled = await fetchGroupOrderEnabled(client, userId);
+    const updatedMembers = await fetchGroupMembers(client, userId);
+    await client.query('COMMIT');
+    return buildGroupOrderState(profile, enabled, updatedMembers);
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function removeGroupMember(
+  pool: DbPool,
+  userId: string,
+  memberId: string,
+): Promise<GroupOrderState> {
+  const trimmedId = typeof memberId === 'string' ? memberId.trim() : '';
+  if (!trimmedId) {
+    throw new OrderServiceError('INVALID_INPUT', 'A valid member ID is required.', 400);
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [userId]);
+
+    const profile = await fetchRawProfile(client, userId);
+    const deleted = await client.query<{ id: string }>(
+      `DELETE FROM group_members
+      WHERE id = $1 AND user_id = $2
+      RETURNING id`,
+      [trimmedId, userId],
+    );
+    if (deleted.rows.length === 0) {
+      throw new OrderServiceError('GROUP_MEMBER_NOT_FOUND', 'Group member not found.', 404);
+    }
+
+    const enabled = await fetchGroupOrderEnabled(client, userId);
+    const updatedMembers = await fetchGroupMembers(client, userId);
+    await client.query('COMMIT');
+    return buildGroupOrderState(profile, enabled, updatedMembers);
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function setGroupOrderEnabled(
+  pool: DbPool,
+  userId: string,
+  rawInput: unknown,
+): Promise<GroupOrderState> {
+  const parsed = groupSettingsInputSchema.safeParse(rawInput ?? {});
+  if (!parsed.success) {
+    throw new OrderServiceError(
+      'INVALID_INPUT',
+      parsed.error.issues.map((i) => i.message).join('; '),
+      400,
+    );
+  }
+  const { enabled } = parsed.data;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [userId]);
+
+    const profile = await fetchRawProfile(client, userId);
+    await client.query(
+      `INSERT INTO group_order_settings (user_id, enabled, updated_at)
+      VALUES ($1, $2, NOW())
+      ON CONFLICT (user_id) DO UPDATE SET
+        enabled = EXCLUDED.enabled,
+        updated_at = NOW()`,
+      [userId, enabled],
+    );
+
+    const members = await fetchGroupMembers(client, userId);
+    await client.query('COMMIT');
+    return buildGroupOrderState(profile, enabled, members);
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 async function resolveUserLocation(

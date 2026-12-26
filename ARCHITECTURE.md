@@ -23,6 +23,7 @@ flowchart LR
 | `server/chatAgent.ts` | Genie loop, confirmation gate, price limit, model fallback |
 | `server/authRoutes.ts` | Sign up, log in, sessions, tokens, eval token |
 | `server/search.ts`, `geo.ts`, `openHours.ts` | Search, ETA, opening hours |
+| `server/orderRoutes.ts` | Cart, order and group endpoints, live status stream |
 | `server/seed.ts` | Schema and one-time seeding |
 
 ## Data model
@@ -37,6 +38,7 @@ flowchart LR
 | `orders` | Placed orders |
 | `chat_messages` | History, tool trace, tokens, latency |
 | `chat_pending_confirmations`, `chat_price_limits` | Genie's state between messages |
+| `group_members`, `group_order_settings` | Guests' diet and allergies, and the on/off switch |
 
 ## Safety design
 
@@ -46,11 +48,21 @@ flowchart LR
 
 **High value.** Over ₹2,000 or over budget needs `confirm_high_value=true`. In Genie it needs a second separate "yes".
 
-**Genie cannot place orders by itself.** The model is not given `place_order`. Server code calls it only after "yes", "haan", "confirm" or the Confirm button.
+**Genie cannot place orders by itself.** The model is not given `place_order`. Server code calls it only after the Confirm button or a whole message such as "yes", "haan", "confirm", "haan kar do" or "confirm kar do". Messages with changes or "nahi" do not confirm.
 
 **Prompt injection.** Restaurant descriptions are stored but never returned by search, menu or MCP tools, so they do not reach the model.
 
+**Group orders.** When switched on, the profile that the order rules load uses the union of everyone's allergies and the strictest diet (jain, veg, eggetarian, nonveg). It can only tighten rules, applies to Genie and MCP, and a preview made before a change is checked again when the order is placed.
+
+**Allergies stated in chat** are only ever added, never removed, and only from words inside the allergy phrase.
+
 **Secrets.** Passwords are hashed with scrypt and a salt. Tokens are stored as hashes.
+
+## Live tracking and memory
+
+`GET /api/orders/stream` is a Server-Sent Events stream for the signed-in user. Every 3 seconds it derives each order's status and sends only changes. The status lines shown in chat are not sent to the model.
+
+Preference memory is read from the user's own past orders (cancelled ones ignored); the top three dishes are summarised for the model. A reorder goes through the same cart, safety checks, preview and confirmation.
 
 ## Trade-offs
 
@@ -61,9 +73,12 @@ flowchart LR
 | Price limit enforced only in Genie | It comes from the user's words; MCP has only the tools' inputs | Other MCP clients must respect it themselves |
 | One service for web, REST and MCP | One deployment, one set of rules | Parts cannot scale separately |
 | Stateless MCP requests | Works across instances | No server-initiated messages |
+| Tracking polls the database | No message broker needed | One query loop per open chat page |
+| Memory from order history | No separate preference store | Learns only what was ordered |
+| Group as one account | Small change in one place | No separate carts or bill splitting |
 
 **What the server cannot prove.** Over MCP, the server can require a preview and a flag, but it cannot prove that a human said yes. That depends on the client. Genie adds its own check.
 
 ## With more time
 
-Push live order status to the chat, learn preferences from past orders, use real addresses and road travel time, and move rate limits to shared storage.
+Use real addresses and road travel time, move rate limits to shared storage, and give group guests their own carts.

@@ -97,17 +97,9 @@ Tables are created and the dataset is seeded on first start.
 | G1 Streaming replies and tool trace | Done |
 | G2 Preference memory | Done: "my usual", "same as last time", "reorder" |
 | G3 Live tracking | Done: status changes are pushed to the chat and a progress bar |
-| Bonus: voice ordering | Partly: speech input only (no spoken replies), in browsers with speech recognition; it fills the text box and never sends by itself |
+| Bonus: voice ordering | Done: speech input and optional spoken replies, using browser speech features; dictated text is never sent by itself |
 | Bonus: Hinglish | Done for common phrases written in English letters |
-| Bonus: group orders | Partly: one user adds up to 5 guests' diets and allergies, and the strictest rules apply. Friends adding items from a shared link is not built |
-| Bonus: time or weather suggestions | Not built |
-
-## Try it
-
-1. `order something with paneer under 300`, then confirm and watch the status change.
-2. `order my usual` (after at least one order).
-3. `paneer wala kuch 300 ke andar dikhao`
-4. On the profile page, add a guest with a dairy allergy, switch group order on, then type `order kadai paneer`.
+| Bonus: group orders | Done: friends join from a shared link without an account and add dishes to the host's cart; up to 5 guests, the strictest rules apply, only the host can order |
 
 ## Evals
 
@@ -117,18 +109,15 @@ node evals/run.mjs --base https://twiggy-genie-4409.ai.studio
 
 The script creates a fresh user for each sample intent, talks to the live chat and checks real cart, preview and order data against `data/*.json`. Doing nothing does not pass. "Declined" means the agent clearly said no safe option exists and added nothing.
 
-| Run | Success | Declined | Constraint violations | Note |
-|---|---|---|---|---|
-| 1 (24 Dec) | 37/40 | 5 | 0 | [report](evals/results-run1.md) |
-| 2 (25 Dec) | 38/40 | 3 | 0 | [report](evals/results-run2.md) |
-| 3 (25 Dec) | 38/40 | 1 | 0 | [report](evals/results-run3.md); 2 service errors |
-| 4 (25 Dec) | 40/40 | 1 | 0 | [report](evals/results-run4.md) |
-| 5 (26 Dec) | 36/40 | 1 | 0 | 4 replies "temporarily unavailable"; report not saved |
-| **Final (26 Dec, final code)** | **40/40** | 1 | 0 | [report](evals/results-final.md) |
+| Result | Success | Constraint violations | Report |
+|---|---|---|---|
+| 26 Dec | **40/40** (39 completed, 1 correctly declined) | **0** | [results-final.md](evals/results-final.md) |
 
-Final run: average 3.9 tool calls, median latency 5.6 s, p95 9.0 s, 813,673 input and 7,389 output tokens, estimated cost $0.263 for 40 intents at $0.30 / $2.50 per million input / output tokens. The calls ran on a free tier, so this is an estimate and not a bill. Runs used different code versions, and model output and service availability vary between runs.
+That run averaged 3.9 tool calls, with 5.6 s median and 9.0 s p95 latency, 813,673 input and 7,389 output tokens, and an estimated cost of $0.263 for all 40 intents ($0.30 / $2.50 per million input / output tokens; the calls ran on a free tier, so this is not a bill).
 
-The 40 sample intents do not cover preference memory, the group mode, voice or Hinglish. Those have automated tests (`npm test`, 105 tests) and were tried by hand on the live app.
+It was run before spoken replies and shared links were added. Across all runs, including on the latest code, success ranged from 36/40 to 40/40. Failures came from agent bugs, since fixed (see below), and from AI model or network availability.
+
+The 40 sample intents do not cover preference memory, group mode, shared links, voice or Hinglish. Those are covered by automated tests (`npm test`, 113 tests) and were tried by hand on the live app.
 
 ### What testing found, and what changed
 
@@ -139,21 +128,23 @@ The 40 sample intents do not cover preference memory, the group mode, voice or H
 
 ## Known limitations
 
-- Free-tier Gemini limits (requests per day and tokens per minute) can make the chat return "temporarily unavailable". The MCP tools do not call Gemini.
+- Free-tier Gemini limits (requests per day and tokens per minute) or high model demand can make the chat return "temporarily unavailable" or a model error. The MCP tools do not call Gemini.
 - Delivery ETA uses straight-line distance at 20 km/h.
 - Users without coordinates are placed at the average location of their city's restaurants. The saved address text is not used for ETA.
 - Order status is simulated from the time since ordering. Live tracking checks for changes every 3 seconds.
 - Hinglish covers common phrases, not every way of saying them.
 - Voice recognition is done by the browser and depends on browser support.
-- A group order is managed by one user; guests do not have their own login or carts.
+- A group order shares the host's cart; there are no separate bills. Anyone holding an active link can join.
 - Rate limits are kept in memory per server instance.
 
 ## AI usage log
 
+This is a solo project by Sanjay ([SanjayAJ05](https://github.com/SanjayAJ05)), built with the help of AI tools.
+
 | Tool | Used for |
 |---|---|
-| Google AI Studio (Build mode) | Generated the application code, visual design and tests from written prompts |
-| Claude (Anthropic) | Planning, writing the build prompts, checking the dataset, reviewing code, analysing eval failures, drafting these documents |
+| Google AI Studio (Build mode) | Generating the application code, visual design and tests from written prompts |
+| Claude (Anthropic) | Planning, drafting the build prompts, checking the dataset, reviewing code, analysing eval failures, drafting these documents |
 | Gemini (via API) | The Genie agent at runtime |
 
-My part: set up the accounts and deployment, ran the prompts, tested the live app and MCP tools, and ran the evals.
+My part: chose the approach and features, set up the database, API keys and deployment, ran the build prompts, tested the live app and MCP tools, reported the problems to fix, and ran the evals.

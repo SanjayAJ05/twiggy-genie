@@ -1,10 +1,29 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AuthForm } from './components/AuthForm.tsx';
 import { ChatPage } from './components/ChatPage.tsx';
+import { JoinGroupPage } from './components/JoinGroupPage.tsx';
 import { ProfilePage } from './components/ProfilePage.tsx';
 import { getProfile, logout, type AuthProfileResponse } from './lib/api.ts';
 
+function extractJoinToken(pathname: string): string | null {
+  if (!pathname.startsWith('/join/')) {
+    return null;
+  }
+  const rest = pathname.slice('/join/'.length).replace(/\/+$/, '');
+  if (!rest || rest.includes('/')) {
+    return null;
+  }
+  try {
+    return decodeURIComponent(rest);
+  } catch {
+    return rest;
+  }
+}
+
 function normalizePath(pathname: string): string {
+  if (extractJoinToken(pathname) !== null) {
+    return pathname;
+  }
   if (
     pathname === '/signup' ||
     pathname === '/login' ||
@@ -20,6 +39,7 @@ export default function App() {
   const [route, setRoute] = useState<string>(() => normalizePath(window.location.pathname));
   const [session, setSession] = useState<AuthProfileResponse | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
+  const joinToken = extractJoinToken(route);
 
   const navigate = useCallback((nextPath: string) => {
     const normalized = normalizePath(nextPath);
@@ -72,7 +92,7 @@ export default function App() {
       <header className="sticky top-0 z-20 border-b border-[#e7dfd5] bg-white/95 backdrop-blur-sm">
         <div
           className={`mx-auto flex h-15 items-center justify-between gap-4 px-4 sm:px-6 ${
-            route === '/chat' ? 'max-w-7xl' : 'max-w-4xl'
+            route === '/chat' ? 'max-w-7xl' : joinToken ? 'max-w-6xl' : 'max-w-4xl'
           }`}
         >
           <button
@@ -144,9 +164,13 @@ export default function App() {
         className={`mx-auto flex min-h-[calc(100dvh-61px)] px-3 sm:px-6 ${
           route === '/chat'
             ? 'max-w-7xl items-start py-3 sm:py-4'
-            : 'max-w-4xl items-center justify-center py-10 sm:py-14'
+            : joinToken
+              ? 'max-w-6xl items-start justify-center py-6 sm:py-8'
+              : 'max-w-4xl items-center justify-center py-10 sm:py-14'
         }`}
       >
+        {joinToken && <JoinGroupPage token={joinToken} />}
+
         {route === '/signup' && (
           <AuthForm
             mode="signup"

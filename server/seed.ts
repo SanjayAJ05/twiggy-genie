@@ -222,6 +222,40 @@ const SCHEMA_SQL = `
     enabled BOOLEAN NOT NULL DEFAULT FALSE,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
+
+  CREATE TABLE IF NOT EXISTS group_share_links (
+    id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_group_share_links_owner
+    ON group_share_links (owner_user_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS group_guest_sessions (
+    id TEXT PRIMARY KEY,
+    share_link_id TEXT NOT NULL REFERENCES group_share_links(id) ON DELETE CASCADE,
+    owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    member_id TEXT NOT NULL REFERENCES group_members(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_group_guest_sessions_link
+    ON group_guest_sessions (share_link_id);
+
+  CREATE TABLE IF NOT EXISTS group_cart_contributions (
+    owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    dish_id TEXT NOT NULL REFERENCES dishes(id) ON DELETE CASCADE,
+    contributor_id TEXT NOT NULL,
+    contributor_name TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity > 0 AND quantity <= 50),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (owner_user_id, dish_id, contributor_id)
+  );
 `;
 
 async function loadSeedData(): Promise<{

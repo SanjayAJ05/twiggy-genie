@@ -21,6 +21,7 @@ import {
 import {
   cancelOrder,
   confirmChatOrder,
+  getCart,
   getChatHistory,
   getGroup,
   listOrders,
@@ -313,6 +314,7 @@ export function ChatPage() {
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [statusLabel, setStatusLabel] = useState('Starting…');
+  const [refreshingCart, setRefreshingCart] = useState(false);
   const [refreshingOrders, setRefreshingOrders] = useState(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -434,6 +436,16 @@ export function ChatPage() {
       })
       .catch(() => {
         // Keep chat usable if group settings fail to load.
+      });
+
+    getCart()
+      .then((enrichedCart) => {
+        if (active) {
+          setCart(enrichedCart);
+        }
+      })
+      .catch(() => {
+        // Chat history already populated the cart fallback.
       });
 
     return () => {
@@ -607,6 +619,9 @@ export function ChatPage() {
         );
       } else if (evt.event === 'cart') {
         setCart(evt.data);
+        void getCart()
+          .then((enrichedCart) => setCart(enrichedCart))
+          .catch(() => {});
       } else if (evt.event === 'preview') {
         setPending(evt.data);
       } else if (evt.event === 'order') {
@@ -790,6 +805,19 @@ export function ChatPage() {
       return;
     }
     void runStream('Confirm', (onEvent) => confirmChatOrder(onEvent));
+  }
+
+  async function handleRefreshCart() {
+    setRefreshingCart(true);
+    setError(null);
+    try {
+      const enriched = await getCart();
+      setCart(enriched);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to refresh cart.');
+    } finally {
+      setRefreshingCart(false);
+    }
   }
 
   async function handleRefreshOrders() {
@@ -1119,6 +1147,18 @@ export function ChatPage() {
             <span className="ml-auto text-xs font-medium tabular-nums text-stone-600">
               {cart.item_count} {cart.item_count === 1 ? 'item' : 'items'}
             </span>
+            <button
+              type="button"
+              onClick={() => void handleRefreshCart()}
+              disabled={refreshingCart}
+              aria-label="Refresh cart"
+              className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-xs font-medium text-stone-700 transition-colors hover:bg-[#faf6f0] hover:text-[#1f1a17] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${refreshingCart ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+            </button>
           </div>
 
           {cart.items.length === 0 ? (
@@ -1130,14 +1170,24 @@ export function ChatPage() {
               )}
               <ul className="divide-y divide-[#f2ece4] text-sm">
                 {cart.items.map((item) => (
-                  <li key={item.dish_id} className="flex items-center justify-between gap-2 py-2">
-                    <span className="text-stone-800">
-                      <span className="font-medium tabular-nums text-[#1f1a17]">{item.quantity} ×</span>{' '}
-                      {item.name}
-                    </span>
-                    <span className="shrink-0 tabular-nums text-stone-800">
-                      {formatCurrency(item.line_total)}
-                    </span>
+                  <li key={item.dish_id} className="py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-stone-800">
+                        <span className="font-medium tabular-nums text-[#1f1a17]">{item.quantity} ×</span>{' '}
+                        {item.name}
+                      </span>
+                      <span className="shrink-0 tabular-nums text-stone-800">
+                        {formatCurrency(item.line_total)}
+                      </span>
+                    </div>
+                    {item.contributors && item.contributors.length > 0 && (
+                      <p className="mt-0.5 text-[11px] text-stone-600">
+                        Added by:{' '}
+                        {item.contributors
+                          .map((c) => `${c.is_owner ? 'You' : c.name} (${c.quantity})`)
+                          .join(', ')}
+                      </p>
+                    )}
                   </li>
                 ))}
               </ul>

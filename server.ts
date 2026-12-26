@@ -10,6 +10,7 @@ import { closeDbPool, getDbPool } from './server/db.ts';
 import { createMcpServer } from './server/mcp.ts';
 import { registerOrderRoutes } from './server/orderRoutes.ts';
 import { registerSearchRoutes } from './server/routes.ts';
+import { registerShareRoutes } from './server/shareRoutes.ts';
 import { ensureSchemaAndSeed } from './server/seed.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -55,6 +56,7 @@ async function startServer(): Promise<void> {
   registerAuthRoutes(app);
   registerSearchRoutes(app);
   registerOrderRoutes(app);
+  registerShareRoutes(app);
   registerChatRoutes(app);
 
   app.use('/mcp', requireApiToken);

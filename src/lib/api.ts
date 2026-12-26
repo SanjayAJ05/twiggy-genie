@@ -119,6 +119,12 @@ export function createMcpToken(name = 'MCP Token'): Promise<CreatedTokenResponse
   });
 }
 
+export interface CartContributor {
+  name: string;
+  quantity: number;
+  is_owner: boolean;
+}
+
 export interface CartItem {
   dish_id: string;
   name: string;
@@ -126,6 +132,7 @@ export interface CartItem {
   unit_price: number;
   line_total: number;
   prep_minutes: number;
+  contributors?: CartContributor[];
 }
 
 export interface CartView {
@@ -249,6 +256,10 @@ export function getChatHistory(): Promise<ChatHistoryResponse> {
   return requestJson<ChatHistoryResponse>('/api/chat/history');
 }
 
+export function getCart(): Promise<CartView> {
+  return requestJson<CartView>('/api/cart');
+}
+
 export function listOrders(): Promise<{ orders: OrderView[] }> {
   return requestJson<{ orders: OrderView[] }>('/api/orders');
 }
@@ -302,6 +313,195 @@ export function setGroupOrderEnabled(enabled: boolean): Promise<GroupOrderState>
     method: 'PUT',
     body: JSON.stringify({ enabled }),
   });
+}
+
+export interface OwnerShareLinkView {
+  active: boolean;
+  link: {
+    id: string;
+    expires_at: string;
+    created_at: string;
+    guest_count: number;
+  } | null;
+}
+
+export interface CreatedShareLinkView {
+  id: string;
+  token: string;
+  path: string;
+  expires_at: string;
+  created_at: string;
+  guest_count: number;
+}
+
+export interface GuestProfileView {
+  id: string;
+  name: string;
+  diet: string;
+  allergens: string[];
+}
+
+export interface GuestShareInfoView {
+  valid: true;
+  expires_at: string;
+  city: string;
+  member_count: number;
+  max_members: number;
+  joined: boolean;
+  guest: GuestProfileView | null;
+}
+
+export interface GuestJoinResponse {
+  guest_token: string;
+  guest: GuestProfileView;
+  expires_at: string;
+  city: string;
+  people_count: number;
+}
+
+export interface GuestDishView {
+  id: string;
+  name: string;
+  veg_type: string;
+  jain_friendly: boolean;
+  spice_level: number;
+  price: number;
+  eta_minutes: number;
+  rating: number;
+}
+
+export interface GuestRestaurantView {
+  id: string;
+  name: string;
+  cuisine: string;
+  rating: number;
+  eta_minutes: number;
+  accepting_orders: boolean;
+  safe_dishes: GuestDishView[];
+}
+
+export interface GuestMenuView {
+  city: string;
+  restaurants: GuestRestaurantView[];
+}
+
+export interface GuestCartContributor {
+  name: string;
+  quantity: number;
+  is_you: boolean;
+}
+
+export interface GuestCartItemView {
+  dish_id: string;
+  name: string;
+  quantity: number;
+  unit_price: number;
+  line_total: number;
+  own_quantity: number;
+  can_remove: boolean;
+  contributors: GuestCartContributor[];
+}
+
+export interface GuestCartView {
+  restaurant_id: string | null;
+  restaurant_name: string | null;
+  items: GuestCartItemView[];
+  item_count: number;
+  total: number;
+}
+
+export function getShareLink(): Promise<OwnerShareLinkView> {
+  return requestJson<OwnerShareLinkView>('/api/group/share');
+}
+
+export function createShareLink(): Promise<CreatedShareLinkView> {
+  return requestJson<CreatedShareLinkView>('/api/group/share', {
+    method: 'POST',
+  });
+}
+
+export function revokeShareLink(): Promise<{ revoked: boolean }> {
+  return requestJson<{ revoked: boolean }>('/api/group/share', {
+    method: 'DELETE',
+  });
+}
+
+function buildGuestHeaders(guestToken?: string | null): HeadersInit | undefined {
+  if (!guestToken) {
+    return undefined;
+  }
+  return { 'X-Guest-Token': guestToken };
+}
+
+export function getShareLinkInfo(
+  shareToken: string,
+  guestToken?: string | null,
+): Promise<GuestShareInfoView> {
+  return requestJson<GuestShareInfoView>(`/api/share/${encodeURIComponent(shareToken)}`, {
+    headers: buildGuestHeaders(guestToken),
+  });
+}
+
+export function joinShareLink(
+  shareToken: string,
+  payload: { name: string; diet: string; allergens: string[] },
+): Promise<GuestJoinResponse> {
+  return requestJson<GuestJoinResponse>(`/api/share/${encodeURIComponent(shareToken)}/join`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getShareMenu(
+  shareToken: string,
+  guestToken: string | null,
+  filters?: { dish_query?: string; cuisine?: string; max_price?: number; veg?: boolean },
+): Promise<GuestMenuView> {
+  const params = new URLSearchParams();
+  if (filters?.dish_query) params.set('dish_query', filters.dish_query);
+  if (filters?.cuisine) params.set('cuisine', filters.cuisine);
+  if (typeof filters?.max_price === 'number') params.set('max_price', String(filters.max_price));
+  if (typeof filters?.veg === 'boolean') params.set('veg', String(filters.veg));
+  const queryString = params.toString();
+  return requestJson<GuestMenuView>(
+    `/api/share/${encodeURIComponent(shareToken)}/menu${queryString ? `?${queryString}` : ''}`,
+    { headers: buildGuestHeaders(guestToken) },
+  );
+}
+
+export function getShareCart(
+  shareToken: string,
+  guestToken: string | null,
+): Promise<GuestCartView> {
+  return requestJson<GuestCartView>(`/api/share/${encodeURIComponent(shareToken)}/cart`, {
+    headers: buildGuestHeaders(guestToken),
+  });
+}
+
+export function addShareCartItem(
+  shareToken: string,
+  guestToken: string | null,
+  payload: { dish_id: string; quantity: number },
+): Promise<GuestCartView> {
+  return requestJson<GuestCartView>(`/api/share/${encodeURIComponent(shareToken)}/cart`, {
+    method: 'POST',
+    headers: buildGuestHeaders(guestToken),
+    body: JSON.stringify(payload),
+  });
+}
+
+export function removeShareCartItem(
+  shareToken: string,
+  guestToken: string | null,
+  dishId: string,
+): Promise<GuestCartView> {
+  return requestJson<GuestCartView>(
+    `/api/share/${encodeURIComponent(shareToken)}/cart/${encodeURIComponent(dishId)}`,
+    {
+      method: 'DELETE',
+      headers: buildGuestHeaders(guestToken),
+    },
+  );
 }
 
 function parseSseBlock(block: string): ChatStreamEvent | null {

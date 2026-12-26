@@ -1,18 +1,23 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Trash2, Users } from 'lucide-react';
+import { Copy, Link2, Trash2, Users } from 'lucide-react';
 import {
   ALLERGENS,
   CITIES,
   DIETS,
   addGroupMember,
   createMcpToken,
+  createShareLink,
   getGroup,
+  getShareLink,
   removeGroupMember,
+  revokeShareLink,
   setGroupOrderEnabled,
   updateProfile,
   type AuthProfileResponse,
+  type CreatedShareLinkView,
   type CreatedTokenResponse,
   type GroupOrderState,
+  type OwnerShareLinkView,
 } from '../lib/api.ts';
 
 interface ProfilePageProps {
@@ -48,6 +53,13 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
   const [memberDiet, setMemberDiet] = useState<string>('veg');
   const [memberAllergens, setMemberAllergens] = useState<string[]>([]);
 
+  const [shareInfo, setShareInfo] = useState<OwnerShareLinkView | null>(null);
+  const [createdShare, setCreatedShare] = useState<CreatedShareLinkView | null>(null);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareCopied, setShareCopied] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
+  const [shareMessage, setShareMessage] = useState<string | null>(null);
+
   useEffect(() => {
     let active = true;
     getGroup()
@@ -65,6 +77,15 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
         if (active) {
           setGroupLoading(false);
         }
+      });
+    getShareLink()
+      .then((state) => {
+        if (active) {
+          setShareInfo(state);
+        }
+      })
+      .catch(() => {
+        // Keep group settings usable if share status fails to load.
       });
     return () => {
       active = false;
@@ -217,6 +238,61 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
       setGroupError(err instanceof Error ? err.message : 'Failed to remove group member.');
     } finally {
       setGroupBusy(false);
+    }
+  }
+
+  async function handleCreateShareLink() {
+    if (shareBusy) return;
+    setShareError(null);
+    setShareMessage(null);
+    setShareCopied(false);
+    setShareBusy(true);
+    try {
+      const created = await createShareLink();
+      setCreatedShare(created);
+      setShareInfo({
+        active: true,
+        link: {
+          id: created.id,
+          expires_at: created.expires_at,
+          created_at: created.created_at,
+          guest_count: created.guest_count,
+        },
+      });
+      setShareMessage('Share link created. It expires in 2 hours and is shown only once.');
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : 'Failed to create share link.');
+    } finally {
+      setShareBusy(false);
+    }
+  }
+
+  async function handleCopyShareLink() {
+    if (!createdShare) return;
+    const url = `${window.location.origin}${createdShare.path}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setShareCopied(true);
+    } catch {
+      setShareCopied(false);
+    }
+  }
+
+  async function handleRevokeShareLink() {
+    if (shareBusy) return;
+    setShareError(null);
+    setShareMessage(null);
+    setShareBusy(true);
+    try {
+      await revokeShareLink();
+      setCreatedShare(null);
+      setShareCopied(false);
+      setShareInfo({ active: false, link: null });
+      setShareMessage('Share link revoked. Guests can no longer use it.');
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : 'Failed to revoke share link.');
+    } finally {
+      setShareBusy(false);
     }
   }
 
@@ -576,6 +652,92 @@ export function ProfilePage({ data, onUpdated, onLogout }: ProfilePageProps) {
                     : 'Add member'}
               </button>
             </form>
+
+            <div className="space-y-3 rounded-xl border border-[#e7dfd5] bg-[#fcf9f5] p-4">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <Link2 className="mt-0.5 h-4 w-4 shrink-0 text-[#c2410c]" aria-hidden="true" />
+                  <div>
+                    <h3 className="text-sm font-semibold text-stone-800">Share link</h3>
+                    <p className="text-xs text-stone-600">
+                      Let friends join and add safe items without an account. Links expire in 2 hours. Only you can preview or place the order.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {shareInfo?.active && shareInfo.link && (
+                <p className="text-xs font-medium text-stone-700">
+                  Active link ({shareInfo.link.guest_count} guest
+                  {shareInfo.link.guest_count === 1 ? '' : 's'} joined) · expires{' '}
+                  {new Date(shareInfo.link.expires_at).toLocaleTimeString('en-IN', {
+                    hour: 'numeric',
+                    minute: '2-digit',
+                  })}
+                </p>
+              )}
+
+              {createdShare && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3">
+                  <p className="text-xs font-semibold text-amber-900">
+                    Copy this link now. For safety, only its hash is stored and it won&apos;t be shown again.
+                  </p>
+                  <div className="mt-2 flex flex-wrap items-center gap-2 sm:flex-nowrap">
+                    <input
+                      type="text"
+                      readOnly
+                      value={`${window.location.origin}${createdShare.path}`}
+                      aria-label="Group share link"
+                      className="min-w-0 flex-1 rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-mono text-xs text-[#1f1a17] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyShareLink()}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600"
+                    >
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      {shareCopied ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={shareBusy}
+                  onClick={() => void handleCreateShareLink()}
+                  className="min-h-[38px] rounded-xl bg-[#c2410c] px-4 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#9a3412] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-1 disabled:opacity-50"
+                >
+                  {shareBusy
+                    ? 'Updating...'
+                    : shareInfo?.active
+                      ? 'Replace share link'
+                      : 'Create share link'}
+                </button>
+                {shareInfo?.active && (
+                  <button
+                    type="button"
+                    disabled={shareBusy}
+                    onClick={() => void handleRevokeShareLink()}
+                    className="min-h-[38px] rounded-xl border border-red-300 bg-white px-4 py-1.5 text-xs font-semibold text-red-800 transition-colors hover:bg-red-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-1 disabled:opacity-50"
+                  >
+                    Revoke link
+                  </button>
+                )}
+              </div>
+
+              {shareError && (
+                <p className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800" role="alert">
+                  {shareError}
+                </p>
+              )}
+              {shareMessage && (
+                <p className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800" role="status">
+                  {shareMessage}
+                </p>
+              )}
+            </div>
           </div>
         )}
 

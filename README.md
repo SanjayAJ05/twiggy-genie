@@ -97,9 +97,9 @@ Tables are created and the dataset is seeded on first start.
 | G1 Streaming replies and tool trace | Done |
 | G2 Preference memory | Done: "my usual", "same as last time", "reorder" |
 | G3 Live tracking | Done: status changes are pushed to the chat and a progress bar |
-| Bonus: voice input | Done in browsers with speech recognition; it fills the text box and never sends by itself |
+| Bonus: voice ordering | Partly: speech input only (no spoken replies), in browsers with speech recognition; it fills the text box and never sends by itself |
 | Bonus: Hinglish | Done for common phrases written in English letters |
-| Bonus: group orders | Done: up to 5 guests, strictest diet and all allergies combined, one account and one bill |
+| Bonus: group orders | Partly: one user adds up to 5 guests' diets and allergies, and the strictest rules apply. Friends adding items from a shared link is not built |
 | Bonus: time or weather suggestions | Not built |
 
 ## Try it
@@ -128,7 +128,7 @@ The script creates a fresh user for each sample intent, talks to the live chat a
 
 Final run: average 3.9 tool calls, median latency 5.6 s, p95 9.0 s, 813,673 input and 7,389 output tokens, estimated cost $0.263 for 40 intents at $0.30 / $2.50 per million input / output tokens. The calls ran on a free tier, so this is an estimate and not a bill. Runs used different code versions, and model output and service availability vary between runs.
 
-The 40 sample intents do not cover preference memory, group orders, voice or Hinglish. Those have automated tests (`npm test`, 105 tests) and were tried by hand on the live app.
+The 40 sample intents do not cover preference memory, the group mode, voice or Hinglish. Those have automated tests (`npm test`, 105 tests) and were tried by hand on the live app.
 
 ### What testing found, and what changed
 

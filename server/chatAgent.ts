@@ -427,8 +427,27 @@ const HINGLISH_ALLERGEN_ALIASES = new Map<string, string>([
   ['lobster', 'shellfish'],
 ]);
 
-const HINGLISH_ALLERGEN_TERMS_RE =
-  /\b(doodh|dudh|milk|dairy|paneer|dahi|curd|makkhan|butter|ghee|cheese|malai|cream|lactose|moongfali|mungfali|singdana|groundnuts?|peanuts?|badam|almonds?|kaju|cashews?|pista|pistachio|akhrot|walnuts?|mewa|tree[\s_-]?nuts?|gehun?|wheat|maida|atta|gluten|soyabean|soybean|soya|soy|tofu|anday|ande|anda|eggs?|jhinga|jhinge|prawns?|shrimp|crab|kekda|lobster|shellfish)\b/gi;
+const HINGLISH_ALLERGEN_TERM_SRC =
+  '(?:doodh|dudh|milk|dairy|paneer|dahi|curd|makkhan|butter|ghee|cheese|malai|cream|lactose|moongfali|mungfali|singdana|groundnuts?|peanuts?|badam|almonds?|kaju|cashews?|pista|pistachio|akhrot|walnuts?|mewa|tree[\\s_-]?nuts?|nuts?|gehun?|wheat|maida|atta|gluten|soyabean|soybean|soya|soy|tofu|anday|ande|anda|eggs?|jhinga|jhinge|prawns?|shrimp|crab|kekda|lobster|shellfish)';
+
+const HINGLISH_ALLERGEN_TERMS_RE = new RegExp(`\\b(${HINGLISH_ALLERGEN_TERM_SRC})\\b`, 'gi');
+
+const NON_FREE_ALLERGEN_TERM_SRC = `${HINGLISH_ALLERGEN_TERM_SRC}(?![\\s-]+free\\b)`;
+const ALLERGEN_LIST_SRC = `(${NON_FREE_ALLERGEN_TERM_SRC}(?:(?:\\s*,\\s*(?:(?:and|aur)\\s+)?|\\s+(?:and|aur)\\s+)${NON_FREE_ALLERGEN_TERM_SRC})*)`;
+
+const ALLERGY_PHRASE_PATTERNS: ReadonlyArray<{ regex: RegExp; checkNegationAfter?: boolean }> = [
+  { regex: new RegExp(`\\ballergic\\s+to\\s+${ALLERGEN_LIST_SRC}`, 'gi') },
+  {
+    regex: new RegExp(`\\b${ALLERGEN_LIST_SRC}\\s+allerg(?:y|ies)\\b`, 'gi'),
+    checkNegationAfter: true,
+  },
+  {
+    regex: new RegExp(`\\b${ALLERGEN_LIST_SRC}\\s+se\\s+(?:koi\\s+)?allerg(?:y|ies)\\b`, 'gi'),
+    checkNegationAfter: true,
+  },
+  { regex: new RegExp(`\\b${ALLERGEN_LIST_SRC}\\s+suit\\s+nahi\\b`, 'gi') },
+  { regex: new RegExp(`\\b${ALLERGEN_LIST_SRC}\\s+pachta\\s+nahi\\b`, 'gi') },
+];
 
 function mapAllergenAlias(raw: string): string {
   const key = raw.trim().toLowerCase();
@@ -440,35 +459,52 @@ export function extractAllergensFromStatement(message: string): string[] {
   if (!text) {
     return [];
   }
-  const hasAllergyPhrase =
-    /\b(?:allergy|allergies|allergic|suit\s+nahi|pachta\s+nahi|dikkat\s+hai)\b/i.test(text);
-  if (!hasAllergyPhrase) {
-    return [];
-  }
   // Never treat negated allergy statements as adding an allergy.
   if (
-    /\b(?:allergy\s+nahi|allergies\s+nahi|allergic\s+nahi|not\s+allergic|no\s+(?:food\s+)?allergy|don'?t\s+have\s+(?:any\s+|a\s+)?allergy|nahi\s+hai\s+(?:koi\s+)?allergy)\b/i.test(
+    /\b(?:(?:koi\s+)?allergy\s+nahi|(?:koi\s+)?allergies\s+nahi|allergic\s+nahi|not\s+allergic|no\s+(?:food\s+)?allergy|don'?t\s+have\s+(?:any\s+|a\s+)?allergy|nahi\s+hai\s+(?:koi\s+)?allergy)\b/i.test(
       text,
     )
   ) {
     return [];
   }
+
   const candidates: string[] = [];
   const seen = new Set<string>();
-  for (const match of text.matchAll(HINGLISH_ALLERGEN_TERMS_RE)) {
-    const token = match[1]?.toLowerCase() ?? '';
-    if (!token) continue;
-    const mapped = mapAllergenAlias(token);
-    const normalized = normalizeAllergens([mapped]);
-    if (normalized.ok) {
-      for (const item of normalized.value) {
-        if (!seen.has(item)) {
-          seen.add(item);
-          candidates.push(item);
+
+  for (const { regex, checkNegationAfter } of ALLERGY_PHRASE_PATTERNS) {
+    regex.lastIndex = 0;
+    for (const match of text.matchAll(regex)) {
+      if (match.index !== undefined) {
+        const leading = text.slice(0, match.index);
+        if (/\b(?:no|not|without|nahi)\s+(?:a\s+|an\s+|any\s+|koi\s+)?$/i.test(leading)) {
+          continue;
+        }
+        if (checkNegationAfter) {
+          const trailing = text.slice(match.index + match[0].length);
+          if (/^\s+nahi\b/i.test(trailing)) {
+            continue;
+          }
+        }
+      }
+      const listText = match[1] ?? '';
+      if (!listText) continue;
+      for (const termMatch of listText.matchAll(HINGLISH_ALLERGEN_TERMS_RE)) {
+        const token = termMatch[1]?.toLowerCase() ?? '';
+        if (!token) continue;
+        const mapped = mapAllergenAlias(token);
+        const normalized = normalizeAllergens([mapped]);
+        if (normalized.ok) {
+          for (const item of normalized.value) {
+            if (!seen.has(item)) {
+              seen.add(item);
+              candidates.push(item);
+            }
+          }
         }
       }
     }
   }
+
   return candidates;
 }
 

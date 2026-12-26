@@ -329,6 +329,26 @@ describe('Hinglish support in Genie', () => {
   });
 
   it('detects Hinglish allergy statements without false positives on negations or food requests', async () => {
+    assert.deepEqual(
+      extractAllergensFromStatement('I am allergic to peanuts, get me paneer butter masala'),
+      ['peanut'],
+    );
+    assert.deepEqual(
+      extractAllergensFromStatement('peanut allergy hai, paneer dikhao'),
+      ['peanut'],
+    );
+    assert.deepEqual(
+      extractAllergensFromStatement('mujhe doodh se allergy hai, tofu wala kuch do'),
+      ['dairy'],
+    );
+    assert.deepEqual(
+      extractAllergensFromStatement('I have a nut allergy. Any wheat free dosa?'),
+      ['peanut', 'tree_nut'],
+    );
+    assert.deepEqual(
+      extractAllergensFromStatement('mujhe kaju aur moongfali se allergy hai'),
+      ['tree_nut', 'peanut'],
+    );
     assert.deepEqual(extractAllergensFromStatement('doodh se allergy hai'), ['dairy']);
     assert.deepEqual(
       extractAllergensFromStatement('mujhe doodh aur moongfali se allergy hai'),
@@ -338,10 +358,20 @@ describe('Hinglish support in Genie', () => {
     assert.deepEqual(extractAllergensFromStatement('jhinga se allergy hai'), ['shellfish']);
     assert.deepEqual(extractAllergensFromStatement('gehu se allergy hai'), ['gluten']);
     assert.deepEqual(extractAllergensFromStatement('badam aur kaju se allergy hai'), ['tree_nut']);
+    assert.deepEqual(
+      extractAllergensFromStatement('doodh suit nahi karta, paneer dikhao'),
+      ['dairy'],
+    );
+    assert.deepEqual(
+      extractAllergensFromStatement('ande, doodh pachta nahi hai'),
+      ['egg', 'dairy'],
+    );
 
-    // Negations and ordinary food requests must return empty.
+    // Negations, X free requests, and ordinary food requests must return empty.
     assert.deepEqual(extractAllergensFromStatement('doodh se allergy nahi hai'), []);
     assert.deepEqual(extractAllergensFromStatement('I am not allergic to dairy'), []);
+    assert.deepEqual(extractAllergensFromStatement('no peanut allergy'), []);
+    assert.deepEqual(extractAllergensFromStatement('wheat free dosa dikhao'), []);
     assert.deepEqual(extractAllergensFromStatement('paneer wala kuch dikhao'), []);
     assert.deepEqual(extractAllergensFromStatement('kuch spicy mangao 300 ke andar'), []);
 

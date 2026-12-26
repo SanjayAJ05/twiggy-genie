@@ -35,6 +35,7 @@ import {
   type PendingConfirmationState,
   type StoredChatMessage,
 } from '../lib/api.ts';
+import { getTimeOfDaySuggestions } from '../lib/timeSuggestions.ts';
 
 interface LiveToolTrace extends ChatToolTraceEntry {
   pending?: boolean;
@@ -324,6 +325,7 @@ export function ChatPage() {
   const [ttsSupported] = useState<boolean>(() => isSpeechSynthesisSupported());
   const [ttsEnabled, setTtsEnabled] = useState(false);
   const [groupOrder, setGroupOrder] = useState<GroupOrderState | null>(null);
+  const [timeSuggestions, setTimeSuggestions] = useState(() => getTimeOfDaySuggestions());
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const knownOrderStatusesRef = useRef<Map<string, OrderStatus>>(new Map());
   const seenTransitionsRef = useRef<Set<string>>(new Set());
@@ -373,6 +375,13 @@ export function ChatPage() {
       stopSpeaking();
     }
   }, [ttsEnabled]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setTimeSuggestions(getTimeOfDaySuggestions());
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     const handleLeave = () => {
@@ -1068,6 +1077,32 @@ export function ChatPage() {
             {voiceMessage}
           </div>
         )}
+
+        <section
+          aria-label="Suggested for this time"
+          className="flex flex-wrap items-center gap-2 border-t border-[#efe9e0] bg-[#fcf9f5] px-3 py-2.5 sm:px-4"
+        >
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-stone-700">
+            <Clock className="h-3.5 w-3.5 shrink-0 text-[#c2410c]" aria-hidden="true" />
+            <span>
+              <strong className="font-semibold text-[#1f1a17]">{timeSuggestions.heading}</strong>
+              <span className="text-stone-600"> · Suggested for this time</span>
+            </span>
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {timeSuggestions.suggestions.map((prompt) => (
+              <button
+                key={prompt}
+                type="button"
+                disabled={sending}
+                onClick={() => handleExamplePrompt(prompt)}
+                className="min-h-[32px] rounded-full border border-[#e7dfd5] bg-white px-3 py-1 text-xs font-medium text-stone-800 transition-colors hover:border-orange-300 hover:bg-orange-50 hover:text-orange-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-1 disabled:opacity-50"
+              >
+                {prompt}
+              </button>
+            ))}
+          </div>
+        </section>
 
         <form onSubmit={handleSubmit} className="flex gap-2 border-t border-[#efe9e0] bg-white p-3 sm:p-4">
           <input

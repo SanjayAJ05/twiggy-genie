@@ -13,6 +13,8 @@ import {
   Square,
   Users,
   UtensilsCrossed,
+  Volume2,
+  VolumeX,
   Wrench,
   XCircle,
 } from 'lucide-react';
@@ -83,6 +85,28 @@ function getSpeechRecognitionConstructor(): SpeechRecognitionConstructor | null 
     webkitSpeechRecognition?: SpeechRecognitionConstructor;
   };
   return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
+
+function isSpeechSynthesisSupported(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    'speechSynthesis' in window &&
+    typeof window.SpeechSynthesisUtterance !== 'undefined'
+  );
+}
+
+function pickIndianEnglishVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
+  const normalized = voices.map((voice) => ({
+    voice,
+    lang: (voice.lang || '').trim().toLowerCase().replaceAll('_', '-'),
+    name: (voice.name || '').toLowerCase(),
+  }));
+  return (
+    normalized.find((v) => v.lang === 'en-in')?.voice ??
+    normalized.find((v) => v.lang.startsWith('en-in'))?.voice ??
+    normalized.find((v) => v.lang.startsWith('en') && v.name.includes('india'))?.voice ??
+    null
+  );
 }
 
 interface DisplayMessage {
@@ -295,6 +319,8 @@ export function ChatPage() {
   const [speechSupported] = useState<boolean>(() => getSpeechRecognitionConstructor() !== null);
   const [listening, setListening] = useState(false);
   const [voiceMessage, setVoiceMessage] = useState<string | null>(null);
+  const [ttsSupported] = useState<boolean>(() => isSpeechSynthesisSupported());
+  const [ttsEnabled, setTtsEnabled] = useState(false);
   const [groupOrder, setGroupOrder] = useState<GroupOrderState | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const knownOrderStatusesRef = useRef<Map<string, OrderStatus>>(new Map());
@@ -302,9 +328,62 @@ export function ChatPage() {
   const eventSourceRef = useRef<EventSource | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const voiceBaseInputRef = useRef<string>('');
+  const ttsEnabledRef = useRef(false);
+  const spokenMessageIdsRef = useRef<Set<string>>(new Set());
+
+  function stopSpeaking() {
+    if (!isSpeechSynthesisSupported()) {
+      return;
+    }
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // Ignore speech synthesis cancel errors
+    }
+  }
+
+  function speakReplyOnce(messageKey: string, text: string) {
+    if (!ttsEnabledRef.current || !isSpeechSynthesisSupported()) {
+      return;
+    }
+    const cleaned = text.trim();
+    if (!cleaned || spokenMessageIdsRef.current.has(messageKey)) {
+      return;
+    }
+    spokenMessageIdsRef.current.add(messageKey);
+    try {
+      window.speechSynthesis.cancel();
+      const utterance = new window.SpeechSynthesisUtterance(cleaned);
+      utterance.lang = 'en-IN';
+      const voice = pickIndianEnglishVoice(window.speechSynthesis.getVoices());
+      if (voice) {
+        utterance.voice = voice;
+      }
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      // Ignore speech synthesis errors so chat stays usable
+    }
+  }
 
   useEffect(() => {
+    ttsEnabledRef.current = ttsEnabled;
+    if (!ttsEnabled) {
+      stopSpeaking();
+    }
+  }, [ttsEnabled]);
+
+  useEffect(() => {
+    const handleLeave = () => {
+      stopSpeaking();
+    };
+    window.addEventListener('pagehide', handleLeave);
+    window.addEventListener('beforeunload', handleLeave);
+    window.addEventListener('tg-logout', handleLeave);
     return () => {
+      window.removeEventListener('pagehide', handleLeave);
+      window.removeEventListener('beforeunload', handleLeave);
+      window.removeEventListener('tg-logout', handleLeave);
+      stopSpeaking();
       if (recognitionRef.current) {
         recognitionRef.current.onresult = null;
         recognitionRef.current.onerror = null;
@@ -460,6 +539,7 @@ export function ChatPage() {
     userLabel: string,
     starter: (onEvent: (event: ChatStreamEvent) => void) => Promise<void>,
   ) {
+    stopSpeaking();
     setError(null);
     setSending(true);
     setStatusLabel('Connecting…');
@@ -475,12 +555,14 @@ export function ChatPage() {
 
     let receivedStreamContent = false;
     let streamErrored = false;
+    let assistantReplyText = '';
 
     const handleEvent = (evt: ChatStreamEvent) => {
       if (evt.event === 'status') {
         setStatusLabel(evt.data.label || `${evt.data.stage}…`);
       } else if (evt.event === 'text') {
         receivedStreamContent = true;
+        assistantReplyText += evt.data.delta;
         setMessages((prev) =>
           prev.map((m) =>
             m.id === tempAssistantId ? { ...m, content: m.content + evt.data.delta } : m,
@@ -558,6 +640,7 @@ export function ChatPage() {
           ),
         );
       } else if (evt.event === 'done') {
+        const finalId = evt.data.message_id || tempAssistantId;
         setMessages((prev) =>
           prev.map((m) =>
             m.id === tempAssistantId
@@ -572,6 +655,9 @@ export function ChatPage() {
               : m,
           ),
         );
+        if (!streamErrored) {
+          speakReplyOnce(finalId, assistantReplyText);
+        }
       }
     };
 
@@ -612,6 +698,7 @@ export function ChatPage() {
       return;
     }
 
+    stopSpeaking();
     setVoiceMessage(null);
     const base = input.trim();
     voiceBaseInputRef.current = base;
@@ -665,6 +752,16 @@ export function ChatPage() {
       setListening(false);
       setVoiceMessage('Could not start voice input. Please try again.');
     }
+  }
+
+  function handleToggleSpokenReplies() {
+    setTtsEnabled((prev) => {
+      const next = !prev;
+      if (!next) {
+        stopSpeaking();
+      }
+      return next;
+    });
   }
 
   function handleSubmit(e: FormEvent) {
@@ -979,6 +1076,26 @@ export function ChatPage() {
                 </>
               ) : (
                 <Mic className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+          )}
+          {ttsSupported && (
+            <button
+              type="button"
+              onClick={handleToggleSpokenReplies}
+              aria-pressed={ttsEnabled}
+              aria-label={ttsEnabled ? 'Turn off spoken replies' : 'Turn on spoken replies'}
+              title={ttsEnabled ? 'Spoken replies on (click to turn off)' : 'Spoken replies off (click to turn on)'}
+              className={
+                ttsEnabled
+                  ? 'inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-orange-300 bg-orange-50 px-3 py-2.5 text-sm font-semibold text-orange-900 transition-colors hover:bg-orange-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2'
+                  : 'inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-[#d6cbc0] bg-[#fcf9f5] px-3 py-2.5 text-sm font-medium text-stone-800 transition-colors hover:border-orange-300 hover:bg-orange-50 hover:text-orange-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2'
+              }
+            >
+              {ttsEnabled ? (
+                <Volume2 className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <VolumeX className="h-4 w-4" aria-hidden="true" />
               )}
             </button>
           )}

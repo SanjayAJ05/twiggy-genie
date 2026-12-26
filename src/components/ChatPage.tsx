@@ -5,10 +5,12 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Mic,
   Receipt,
   RefreshCw,
   Send,
   ShoppingBag,
+  Square,
   UtensilsCrossed,
   Wrench,
   XCircle,
@@ -30,6 +32,54 @@ import {
 
 interface LiveToolTrace extends ChatToolTraceEntry {
   pending?: boolean;
+}
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionResultListLike {
+  length: number;
+  [index: number]: SpeechRecognitionResultLike;
+}
+
+interface SpeechRecognitionEventLike extends Event {
+  results: SpeechRecognitionResultListLike;
+}
+
+interface SpeechRecognitionErrorEventLike extends Event {
+  error: string;
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionConstructor(): SpeechRecognitionConstructor | null {
+  if (typeof window === 'undefined') {
+    return null;
+  }
+  const win = window as Window & {
+    SpeechRecognition?: SpeechRecognitionConstructor;
+    webkitSpeechRecognition?: SpeechRecognitionConstructor;
+  };
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
 }
 
 interface DisplayMessage {
@@ -239,10 +289,31 @@ export function ChatPage() {
   const [refreshingOrders, setRefreshingOrders] = useState(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [speechSupported] = useState<boolean>(() => getSpeechRecognitionConstructor() !== null);
+  const [listening, setListening] = useState(false);
+  const [voiceMessage, setVoiceMessage] = useState<string | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const knownOrderStatusesRef = useRef<Map<string, OrderStatus>>(new Map());
   const seenTransitionsRef = useRef<Set<string>>(new Set());
   const eventSourceRef = useRef<EventSource | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const voiceBaseInputRef = useRef<string>('');
+
+  useEffect(() => {
+    return () => {
+      if (recognitionRef.current) {
+        recognitionRef.current.onresult = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onend = null;
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // Ignore abort errors during cleanup
+        }
+        recognitionRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -502,12 +573,95 @@ export function ChatPage() {
     }
   }
 
+  function stopVoiceInput() {
+    const recognition = recognitionRef.current;
+    if (!recognition) {
+      setListening(false);
+      return;
+    }
+    try {
+      recognition.stop();
+    } catch {
+      recognitionRef.current = null;
+      setListening(false);
+    }
+  }
+
+  function handleToggleVoiceInput() {
+    if (listening) {
+      stopVoiceInput();
+      return;
+    }
+    const RecognitionCtor = getSpeechRecognitionConstructor();
+    if (!RecognitionCtor || sending) {
+      return;
+    }
+
+    setVoiceMessage(null);
+    const base = input.trim();
+    voiceBaseInputRef.current = base;
+
+    const recognition = new RecognitionCtor();
+    recognition.lang = 'en-IN';
+    recognition.continuous = false;
+    recognition.interimResults = true;
+
+    recognition.onresult = (event) => {
+      const parts: string[] = [];
+      for (let i = 0; i < event.results.length; i += 1) {
+        const transcript = event.results[i]?.[0]?.transcript ?? '';
+        if (transcript) {
+          parts.push(transcript);
+        }
+      }
+      const spoken = parts.join(' ').trim();
+      const prefix = voiceBaseInputRef.current;
+      // Only update the input box; never auto-send or auto-confirm.
+      setInput(prefix ? (spoken ? `${prefix} ${spoken}` : prefix) : spoken);
+    };
+
+    recognition.onerror = (event) => {
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        setVoiceMessage(
+          'Microphone permission denied. Please allow microphone access to use voice input.',
+        );
+      } else if (event.error === 'audio-capture') {
+        setVoiceMessage('No microphone was found on this device.');
+      } else if (event.error === 'no-speech') {
+        setVoiceMessage('No speech heard. Please try again.');
+      } else if (event.error !== 'aborted') {
+        setVoiceMessage('Voice input stopped. Please try again.');
+      }
+      recognitionRef.current = null;
+      setListening(false);
+    };
+
+    recognition.onend = () => {
+      recognitionRef.current = null;
+      setListening(false);
+    };
+
+    recognitionRef.current = recognition;
+    try {
+      setListening(true);
+      recognition.start();
+    } catch {
+      recognitionRef.current = null;
+      setListening(false);
+      setVoiceMessage('Could not start voice input. Please try again.');
+    }
+  }
+
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
     const trimmed = input.trim();
     if (!trimmed || sending) {
       return;
     }
+    if (listening) {
+      stopVoiceInput();
+    }
+    setVoiceMessage(null);
     setInput('');
     void runStream(trimmed, (onEvent) => sendChatMessage(trimmed, onEvent));
   }
@@ -731,6 +885,32 @@ export function ChatPage() {
           </div>
         )}
 
+        {listening && (
+          <div
+            className="mx-4 mb-2 flex items-center justify-between gap-2 rounded-xl border border-orange-200 bg-orange-50 px-3.5 py-2 text-xs font-medium text-orange-900 sm:mx-5"
+            role="status"
+            aria-live="polite"
+          >
+            <span>Listening… check the words in the box and press Send when ready.</span>
+            <button
+              type="button"
+              onClick={stopVoiceInput}
+              className="shrink-0 rounded-lg border border-orange-300 bg-white px-2.5 py-1 text-xs font-semibold text-orange-900 transition-colors hover:bg-orange-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-1"
+            >
+              Stop
+            </button>
+          </div>
+        )}
+
+        {!listening && voiceMessage && (
+          <div
+            className="mx-4 mb-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900 sm:mx-5"
+            role="alert"
+          >
+            {voiceMessage}
+          </div>
+        )}
+
         <form onSubmit={handleSubmit} className="flex gap-2 border-t border-[#efe9e0] bg-white p-3 sm:p-4">
           <input
             type="text"
@@ -745,6 +925,30 @@ export function ChatPage() {
             disabled={sending}
             className="min-h-[44px] min-w-0 flex-1 rounded-xl border border-[#d6cbc0] bg-[#fcf9f5] px-3.5 py-2.5 text-sm text-[#1f1a17] transition-colors placeholder:text-stone-500 focus:border-[#c2410c] focus:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 disabled:bg-stone-100"
           />
+          {speechSupported && (
+            <button
+              type="button"
+              onClick={handleToggleVoiceInput}
+              disabled={sending}
+              aria-pressed={listening}
+              aria-label={listening ? 'Stop voice input' : 'Start voice input'}
+              title={listening ? 'Stop listening' : 'Speak your message (en-IN)'}
+              className={
+                listening
+                  ? 'inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-orange-300 bg-orange-50 px-3 py-2.5 text-sm font-semibold text-orange-900 transition-colors hover:bg-orange-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2 disabled:opacity-50'
+                  : 'inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-[#d6cbc0] bg-[#fcf9f5] px-3 py-2.5 text-sm font-medium text-stone-800 transition-colors hover:border-orange-300 hover:bg-orange-50 hover:text-orange-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-600 focus-visible:ring-offset-2 disabled:opacity-50'
+              }
+            >
+              {listening ? (
+                <>
+                  <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                  <span className="hidden sm:inline">Stop</span>
+                </>
+              ) : (
+                <Mic className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+          )}
           <button
             type="submit"
             disabled={sending || !input.trim()}

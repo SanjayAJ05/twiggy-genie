@@ -100,6 +100,7 @@ Tables are created and the dataset is seeded on first start.
 | Bonus: voice ordering | Done: speech input and optional spoken replies, using browser speech features; dictated text is never sent by itself |
 | Bonus: Hinglish | Done for common phrases written in English letters |
 | Bonus: group orders | Done: friends join from a shared link without an account and add dishes to the host's cart; up to 5 guests, the strictest rules apply, only the host can order |
+| Bonus: time-based suggestions | Done: the chat offers two suggestions for the current local time |
 
 ## Evals
 
@@ -115,9 +116,9 @@ The script creates a fresh user for each sample intent, talks to the live chat a
 
 That run averaged 3.9 tool calls, with 5.6 s median and 9.0 s p95 latency, 813,673 input and 7,389 output tokens, and an estimated cost of $0.263 for all 40 intents ($0.30 / $2.50 per million input / output tokens; the calls ran on a free tier, so this is not a bill).
 
-It was run before spoken replies and shared links were added. Across all runs, including on the latest code, success ranged from 36/40 to 40/40. Failures came from agent bugs, since fixed (see below), and from AI model or network availability.
+It was run before spoken replies, shared links and time suggestions were added. Across all runs, including on the latest code, success ranged from 36/40 to 40/40. Failures came from agent bugs, since fixed (see below), and from AI model or network availability.
 
-The 40 sample intents do not cover preference memory, group mode, shared links, voice or Hinglish. Those are covered by automated tests (`npm test`, 113 tests) and were tried by hand on the live app.
+The 40 sample intents do not cover preference memory, group mode, shared links, voice or Hinglish. Those are covered by automated tests (`npm test`, 118 tests) and were tried by hand on the live app.
 
 ### What testing found, and what changed
 
